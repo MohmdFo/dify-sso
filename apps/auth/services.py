@@ -1,0 +1,359 @@
+"""
+This module provides the main business logic for the Dify SSO Gateway's integration with
+Casdoor OAuth, token management, and tenant/account handling. It includes functions to:
+
+- Generate Dify-style access and refresh tokens.
+- Construct Casdoor OAuth URLs for login and signup.
+- Exchange authorization codes for tokens.
+- Parse and verify JWT tokens using a provided certificate.
+- Ensure a tenant exists in the database for a given account.
+- Process the overall login flow including database operations and token generation.
+
+Environment variables are used to configure credentials, database, and Redis connections.
+"""
+
+import os
+import urllib.parse
+import requests
+import jwt
+import secrets
+import datetime
+import logging
+import redis
+
+from fastapi import HTTPException
+from fastapi.responses import RedirectResponse
+from cryptography import x509
+from cryptography.hazmat.backends import default_backend
+from sqlalchemy.ext.automap import automap_base
+from sqlalchemy.orm import sessionmaker
+from sqlalchemy import create_engine
+
+# Casdoor credentials and certificate
+# Load the certificate from a file path defined in the environment
+cert_file_path = os.getenv("CASDOOR_CERT_PATH")
+if not cert_file_path:
+    raise RuntimeError("CASDOOR_CERT_PATH environment variable is not set.")
+with open(cert_file_path, "r") as cert_file:
+    CASDOOR_CERT = cert_file.read()
+
+
+# Retrieve credentials from environment variables
+CASDOOR_ENDPOINT = os.getenv("CASDOOR_ENDPOINT")
+CASDOOR_CLIENT_ID = os.getenv("CASDOOR_CLIENT_ID")
+CASDOOR_CLIENT_SECRET = os.getenv("CASDOOR_CLIENT_SECRET")
+CASDOOR_ORG_NAME = os.getenv("CASDOOR_ORG_NAME")
+CASDOOR_APP_NAME = os.getenv("CASDOOR_APP_NAME")
+
+# Database connection details
+DB_USER = os.getenv("DB_USER")
+DB_PASSWORD = os.getenv("DB_PASSWORD")
+DB_HOST = os.getenv("DB_HOST")
+DB_PORT = os.getenv("DB_PORT")
+DB_NAME = os.getenv("DB_NAME")
+DATABASE_URL = f"postgresql://{DB_USER}:{DB_PASSWORD}@{DB_HOST}:{DB_PORT}/{DB_NAME}"
+
+# Shared secret for generating Dify tokens
+SECRET_KEY = os.getenv("SECRET_KEY")
+
+# Redis configuration
+REDIS_HOST = os.getenv("REDIS_HOST")
+REDIS_PORT = os.getenv("REDIS_PORT")
+REDIS_PASSWORD = os.getenv("REDIS_PASSWORD")
+REDIS_DB = os.getenv("REDIS_DB")
+redis_client = redis.Redis(
+    host=REDIS_HOST,
+    port=REDIS_PORT,
+    password=REDIS_PASSWORD,
+    db=REDIS_DB,
+    decode_responses=True
+)
+
+# Dify Domain
+
+DIFY_DOMAIN = os.getenv("DIFY_DOMAIN")
+
+def generate_dify_access_token(account_id: str, expire_minutes: int = 60, edition: str = "dify") -> str:
+    """
+    Generate a Dify-style access token (JWT) for the given account.
+
+    This function creates a JWT with the following payload:
+    - user_id: The account identifier.
+    - exp: The expiration time (current UTC time + expire_minutes).
+    - iss: Issuer, set as "SELF_HOSTED".
+    - sub: Subject, set as "Console API Passport".
+    
+    :param account_id: Unique identifier of the user's account.
+    :param expire_minutes: The token's expiration time in minutes. Defaults to 60.
+    :param edition: A custom field indicating the edition (e.g., "dify"). Defaults to "dify".
+    :return: A string representation of the encoded JWT access token.
+    """
+    exp_dt = datetime.datetime.utcnow() + datetime.timedelta(minutes=expire_minutes)
+    payload = {
+        "user_id": account_id,
+        "exp": int(exp_dt.timestamp()),
+        "iss": "SELF_HOSTED",
+        "sub": "Console API Passport"
+    }
+    token = jwt.encode(payload, SECRET_KEY, algorithm="HS256")
+    if isinstance(token, bytes):
+        token = token.decode("utf-8")
+    return token
+
+def generate_dify_refresh_token(account_id: str) -> str:
+    """
+    Generate a refresh token for the given account and store it in Redis.
+
+    This function creates a secure random hexadecimal token,
+    then stores it in Redis with two keys:
+      - "refresh_token:<token>": maps to the account ID (expires in 30 days)
+      - "account_refresh_token:<account_id>": maps to the token (expires in 30 days)
+    
+    :param account_id: Unique identifier of the user's account.
+    :return: The generated refresh token as a hexadecimal string.
+    """
+    token = secrets.token_hex(64)
+    redis_client.setex(f"refresh_token:{token}", 30 * 24 * 3600, account_id)
+    redis_client.setex(f"account_refresh_token:{account_id}", 30 * 24 * 3600, token)
+    return token
+
+def get_casdoor_login_url(redirect_uri: str, state: str = "state") -> str:
+    """
+    Construct the Casdoor OAuth login URL.
+
+    :param redirect_uri: The callback URL where Casdoor will redirect after authentication.
+    :param state: An optional state parameter (defaults to "state").
+    :return: A string containing the complete Casdoor login URL with query parameters.
+    """
+    base_url = CASDOOR_ENDPOINT.rstrip("/")
+    params = {
+        "client_id": CASDOOR_CLIENT_ID,
+        "redirect_uri": redirect_uri,
+        "response_type": "code",
+        "scope": "openid profile email",
+        "state": state,
+    }
+    query_string = urllib.parse.urlencode(params)
+    return f"{base_url}/login/oauth/authorize?{query_string}"
+
+def get_casdoor_signup_url(redirect_uri: str, state: str = "state") -> str:
+    """
+    Construct the Casdoor OAuth signup URL.
+
+    :param redirect_uri: The callback URL where Casdoor will redirect after signup.
+    :param state: An optional state parameter (defaults to "state").
+    :return: A string containing the complete Casdoor signup URL with query parameters.
+    """
+    base_url = CASDOOR_ENDPOINT.rstrip("/")
+    params = {
+        "client_id": CASDOOR_CLIENT_ID,
+        "redirect_uri": redirect_uri,
+        "response_type": "code",
+        "scope": "openid profile email",
+        "state": state,
+    }
+    query_string = urllib.parse.urlencode(params)
+    return f"{base_url}/signup/oauth/authorize?{query_string}"
+
+def get_oauth_token(code: str) -> dict:
+    """
+    Exchange the Casdoor OAuth authorization code for an access token.
+
+    This function sends a POST request to the Casdoor token endpoint with the provided code.
+    If the response status is not 200 (OK), it raises an HTTPException.
+
+    :param code: The authorization code received from Casdoor.
+    :return: A dictionary representing the OAuth token response (expected to contain an "id_token").
+    :raises HTTPException: If the token request fails (status code != 200).
+    """
+    url = f"{CASDOOR_ENDPOINT.rstrip('/')}/api/login/oauth/access_token"
+    payload = {
+        "grant_type": "authorization_code",
+        "client_id": CASDOOR_CLIENT_ID,
+        "client_secret": CASDOOR_CLIENT_SECRET,
+        "code": code,
+    }
+    response = requests.post(url, data=payload)
+    if response.status_code != 200:
+        raise HTTPException(status_code=400, detail="Failed to obtain token")
+    return response.json()
+
+def parse_jwt_token(token: str) -> dict:
+    """
+    Verify and decode the provided JWT token using the Casdoor certificate.
+
+    This function loads the certificate, extracts the public key, and attempts to decode
+    the JWT with the audience set to the Casdoor client ID and a leeway of 60 seconds.
+
+    :param token: The JWT token string to be parsed.
+    :return: A dictionary containing the decoded token payload.
+    :raises jwt.PyJWTError: If the token validation or decoding fails.
+    """
+    certificate = x509.load_pem_x509_certificate(CASDOOR_CERT.encode("utf-8"), default_backend())
+    public_key = certificate.public_key()
+    return jwt.decode(
+        token,
+        public_key,
+        algorithms=["RS256"],
+        audience=CASDOOR_CLIENT_ID,
+        leeway=60
+    )
+
+def ensure_tenant(account, session, Base):
+    """
+    Ensure that a tenant exists for the provided account in the database.
+
+    This function checks if the tables "tenants" and "tenant_account_joins" are present.
+    It then attempts to retrieve the tenant corresponding to the account via an explicit join.
+    If no tenant exists, it creates a new tenant and an associated join record.
+
+    :param account: The account object for which to ensure tenant existence.
+    :param session: The SQLAlchemy session used for database operations.
+    :param Base: The automapped Base containing the database schema.
+    :return: The tenant object corresponding to the account.
+    :raises HTTPException: If the necessary tables are not found in the schema.
+    """
+    if "tenants" not in Base.classes.keys() or "tenant_account_joins" not in Base.classes.keys():
+        raise HTTPException(status_code=500, detail="Tenants or tenant_account_joins table not found in database schema.")
+    
+    Tenant = Base.classes.tenants
+    TenantAccountJoin = Base.classes.tenant_account_joins
+    
+    tenant = session.query(Tenant).join(
+        TenantAccountJoin,
+        Tenant.id == TenantAccountJoin.tenant_id
+    ).filter(TenantAccountJoin.account_id == account.id).first()
+    
+    if not tenant:
+        tenant = Tenant(
+            name=f"{account.name}'s Workspace",
+            created_at=datetime.datetime.utcnow(),
+            updated_at=datetime.datetime.utcnow()
+        )
+        session.add(tenant)
+        session.commit()
+        ta = TenantAccountJoin(
+            tenant_id=tenant.id,
+            account_id=account.id,
+            role="owner",
+            current=True,
+            created_at=datetime.datetime.utcnow(),
+            updated_at=datetime.datetime.utcnow()
+        )
+        session.add(ta)
+        session.commit()
+        logging.info(f"Created new tenant {tenant.id} for account {account.id}")
+    return tenant
+
+def process_dify_login(user_info: dict, redirect_uri: str) -> RedirectResponse:
+    """
+    Process the login flow using the user information obtained from Casdoor.
+
+    This function performs the following steps:
+    
+    1. Extracts necessary user information (email, name, open_id) from the provided user_info dictionary.
+       It raises an HTTPException if essential details are missing.
+    2. Connects to the PostgreSQL database using SQLAlchemy and reflects the schema.
+    3. Checks for an existing account associated with the provided email.
+       - If an account exists, it logs the event.
+       - If not, a new account is created.
+    4. Updates or creates the corresponding account integration record for Casdoor.
+    5. Ensures that a tenant exists for the account by calling `ensure_tenant`.
+    6. Generates an access token and a refresh token.
+    7. Constructs a redirect URL by appending the generated tokens as query parameters.
+    8. Creates a RedirectResponse that includes setting cookies for the tokens.
+    
+    :param user_info: Dictionary containing user information extracted from the JWT token.
+    :param redirect_uri: The base URI to which the user will be redirected with tokens appended.
+    :return: A FastAPI RedirectResponse that redirects the user to the application with tokens.
+    :raises HTTPException: If required user information is missing or database tables are not found.
+    """
+    email = user_info.get("email")
+    name = user_info.get("name") or (email.split("@")[0] if email else "User")
+    open_id = user_info.get("sub") or user_info.get("id")
+    if not email or not open_id:
+        raise HTTPException(status_code=400, detail="Insufficient user information from Casdoor.")
+
+    engine = create_engine(DATABASE_URL)
+    Base = automap_base()
+    Base.prepare(engine, reflect=True)
+    Session = sessionmaker(bind=engine)
+    session = Session()
+
+    if "accounts" not in Base.classes.keys():
+        session.close()
+        raise HTTPException(status_code=500, detail="Accounts table not found in database schema.")
+    Account = Base.classes.accounts
+
+    account = session.query(Account).filter_by(email=email).first()
+    if account:
+        logging.info(f"Existing account found for email: {email}")
+    else:
+        logging.info(f"No account found for email: {email}. Creating a new account.")
+        account = Account(
+            email=email,
+            name=name,
+            status="active",
+            created_at=datetime.datetime.utcnow(),
+            updated_at=datetime.datetime.utcnow(),
+            initialized_at=datetime.datetime.utcnow()
+        )
+        session.add(account)
+        session.commit()
+
+    account_id = str(account.id)
+
+    mapped_tables = [t.lower() for t in Base.classes.keys()]
+    if "account_integrates" in mapped_tables:
+        actual_table_name = [t for t in Base.classes.keys() if t.lower() == "account_integrates"][0]
+        AccountIntegrates = getattr(Base.classes, actual_table_name)
+        integrate = session.query(AccountIntegrates).filter_by(account_id=account_id, provider="casdoor").first()
+        if integrate:
+            integrate.open_id = open_id
+            logging.info(f"Updated account_integrates for account {account_id}.")
+        else:
+            new_integrate = AccountIntegrates(
+                account_id=account_id,
+                provider="casdoor",
+                open_id=open_id,
+                encrypted_token="",  # Satisfy NOT NULL constraint
+                created_at=datetime.datetime.utcnow(),
+                updated_at=datetime.datetime.utcnow()
+            )
+            session.add(new_integrate)
+            logging.info(f"Created new account_integrates for account {account_id}.")
+        session.commit()
+    else:
+        session.close()
+        raise HTTPException(status_code=500, detail="account_integrates table not found in database.")
+
+    ensure_tenant(account, session, Base)
+
+    console_token = generate_dify_access_token(account_id, expire_minutes=60, edition="dify")
+    refresh_token = generate_dify_refresh_token(account_id)
+
+    redirect_url = f"{redirect_uri}?access_token={console_token}&refresh_token={refresh_token}"
+    response = RedirectResponse(url=redirect_url, status_code=302)
+
+    response.set_cookie(
+        key="console_token",
+        value=console_token,
+        httponly=True,
+        secure=False,  # Change to True if using HTTPS
+        max_age=60*60,  # 1 hour
+        domain=DIFY_DOMAIN,
+        path="/"
+    )
+    response.set_cookie(
+        key="refresh_token",
+        value=refresh_token,
+        httponly=True,
+        secure=False,
+        max_age=30*24*3600,  # 30 days
+        domain=DIFY_DOMAIN,
+        path="/"
+    )
+
+    session.close()
+    logging.info(f"Redirecting user to {redirect_url} with tokens.")
+    return response
