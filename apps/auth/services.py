@@ -20,6 +20,7 @@ import secrets
 import datetime
 import logging
 import redis
+from dotenv import load_dotenv
 
 from fastapi import HTTPException
 from fastapi.responses import RedirectResponse
@@ -28,6 +29,8 @@ from cryptography.hazmat.backends import default_backend
 from sqlalchemy.ext.automap import automap_base
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy import create_engine
+
+load_dotenv()
 
 # Casdoor credentials and certificate
 # Load the certificate from a file path defined in the environment

@@ -105,4 +105,4 @@ def callback(request: Request):
     # Process login and redirect with tokens – mimic Dify’s SSO flow.
     # Note: You may choose to compute this redirect URI dynamically as well,
     # perhaps from a configuration or another endpoint.
-    return process_dify_login(user_info, redirect_uri=f"http://213.233.184.201/apps")
+    return process_dify_login(user_info, redirect_uri=f"http://156.255.1.63/home")
