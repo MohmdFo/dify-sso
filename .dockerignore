@@ -1,0 +1,9 @@
+# Ignore Python cache
+__pycache__/
+*.pyc
+
+# Ignore local venv
+.venv/
+
+# Git metadata
+.git
