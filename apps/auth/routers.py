@@ -1,4 +1,6 @@
 import logging
+import os
+from dotenv import load_dotenv
 
 from fastapi import APIRouter, Request, HTTPException
 from fastapi.responses import RedirectResponse
@@ -10,6 +12,9 @@ from .services import (
     parse_jwt_token,
     process_dify_login
 )
+
+# Load environment variables from .env file
+load_dotenv()
 
 router = APIRouter()
 
@@ -91,6 +96,7 @@ def callback(request: Request):
     logging.info(f"Received callback with code: {code}")
 
     token_info = get_oauth_token(code)
+    logging.info(f"Token info from Casdoor: {token_info}")
     id_token = token_info.get("id_token")
     if not id_token:
         raise HTTPException(status_code=400, detail="Token response missing id_token")
@@ -98,11 +104,14 @@ def callback(request: Request):
     try:
         user_info = parse_jwt_token(id_token)
         logging.info("JWT token parsed successfully.")
+        logging.info(f"User info from JWT: {user_info}")
     except Exception as e:
         logging.exception("Error parsing token")
         raise HTTPException(status_code=400, detail=f"Error parsing token: {str(e)}")
 
-    # Process login and redirect with tokens – mimic Dify’s SSO flow.
-    # Note: You may choose to compute this redirect URI dynamically as well,
-    # perhaps from a configuration or another endpoint.
-    return process_dify_login(user_info, redirect_uri=f"http://156.255.1.63/home")
+    # Load DIFY_DOMAIN from environment variables
+    dify_domain = os.getenv("DIFY_DOMAIN", "http://dify.ai-lab.ir")
+    redirect_uri = f"http://{dify_domain}" if not dify_domain.startswith(("http://", "https://")) else dify_domain
+
+    # Process login and redirect with tokens – mimic Dify's SSO flow.
+    return process_dify_login(user_info, redirect_uri=redirect_uri)

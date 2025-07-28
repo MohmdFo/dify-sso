@@ -43,27 +43,52 @@ with open(cert_file_path, "r") as cert_file:
 
 # Retrieve credentials from environment variables
 CASDOOR_ENDPOINT = os.getenv("CASDOOR_ENDPOINT")
+if not CASDOOR_ENDPOINT:
+    raise RuntimeError("CASDOOR_ENDPOINT environment variable is not set.")
+
 CASDOOR_CLIENT_ID = os.getenv("CASDOOR_CLIENT_ID")
+if not CASDOOR_CLIENT_ID:
+    raise RuntimeError("CASDOOR_CLIENT_ID environment variable is not set.")
+
 CASDOOR_CLIENT_SECRET = os.getenv("CASDOOR_CLIENT_SECRET")
+if not CASDOOR_CLIENT_SECRET:
+    raise RuntimeError("CASDOOR_CLIENT_SECRET environment variable is not set.")
+
 CASDOOR_ORG_NAME = os.getenv("CASDOOR_ORG_NAME")
+if not CASDOOR_ORG_NAME:
+    raise RuntimeError("CASDOOR_ORG_NAME environment variable is not set.")
+
 CASDOOR_APP_NAME = os.getenv("CASDOOR_APP_NAME")
+if not CASDOOR_APP_NAME:
+    raise RuntimeError("CASDOOR_APP_NAME environment variable is not set.")
+
+# Log Casdoor configuration for debugging
+logging.info(f"Casdoor config - Endpoint: {CASDOOR_ENDPOINT}, Client ID: {CASDOOR_CLIENT_ID}, Org: {CASDOOR_ORG_NAME}, App: {CASDOOR_APP_NAME}")
 
 # Database connection details
-DB_USER = os.getenv("DB_USER")
-DB_PASSWORD = os.getenv("DB_PASSWORD")
-DB_HOST = os.getenv("DB_HOST")
-DB_PORT = os.getenv("DB_PORT")
-DB_NAME = os.getenv("DB_NAME")
+DB_USER = os.getenv("DB_USER", "postgres")
+DB_PASSWORD = os.getenv("DB_PASSWORD", "")
+DB_HOST = os.getenv("DB_HOST", "localhost")
+DB_PORT = os.getenv("DB_PORT", "5432")
+DB_NAME = os.getenv("DB_NAME", "dify")
+
+# Log database configuration for debugging
+logging.info(f"Database config - User: {DB_USER}, Host: {DB_HOST}, Port: {DB_PORT}, DB: {DB_NAME}")
+
 DATABASE_URL = f"postgresql://{DB_USER}:{DB_PASSWORD}@{DB_HOST}:{DB_PORT}/{DB_NAME}"
 
 # Shared secret for generating Dify tokens
-SECRET_KEY = os.getenv("SECRET_KEY")
+SECRET_KEY = os.getenv("SECRET_KEY", "your-secret-key-here")
 
 # Redis configuration
-REDIS_HOST = os.getenv("REDIS_HOST")
-REDIS_PORT = os.getenv("REDIS_PORT")
-REDIS_PASSWORD = os.getenv("REDIS_PASSWORD")
-REDIS_DB = os.getenv("REDIS_DB")
+REDIS_HOST = os.getenv("REDIS_HOST", "localhost")
+REDIS_PORT = int(os.getenv("REDIS_PORT", "6379"))
+REDIS_PASSWORD = os.getenv("REDIS_PASSWORD", "")
+REDIS_DB = int(os.getenv("REDIS_DB", "0"))
+
+# Log Redis configuration for debugging
+logging.info(f"Redis config - Host: {REDIS_HOST}, Port: {REDIS_PORT}, DB: {REDIS_DB}")
+
 redis_client = redis.Redis(
     host=REDIS_HOST,
     port=REDIS_PORT,
