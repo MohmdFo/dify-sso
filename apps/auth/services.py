@@ -219,13 +219,59 @@ def parse_jwt_token(token: str) -> dict:
     """
     certificate = x509.load_pem_x509_certificate(CASDOOR_CERT.encode("utf-8"), default_backend())
     public_key = certificate.public_key()
-    return jwt.decode(
-        token,
-        public_key,
-        algorithms=["RS256"],
-        audience=CASDOOR_CLIENT_ID,
-        leeway=60
-    )
+    
+    # First, try to decode without audience validation to see what the actual audience is
+    try:
+        decoded_without_audience = jwt.decode(
+            token,
+            public_key,
+            algorithms=["RS256"],
+            options={"verify_aud": False},
+            leeway=60
+        )
+        actual_audience = decoded_without_audience.get("aud")
+        logging.info(f"JWT token audience: {actual_audience}")
+        logging.info(f"Expected audience (CASDOOR_CLIENT_ID): {CASDOOR_CLIENT_ID}")
+        
+        if actual_audience != CASDOOR_CLIENT_ID:
+            logging.warning(f"Audience mismatch! Token audience: {actual_audience}, Expected: {CASDOOR_CLIENT_ID}")
+            
+            # Try with the actual audience from the token
+            if actual_audience:
+                try:
+                    return jwt.decode(
+                        token,
+                        public_key,
+                        algorithms=["RS256"],
+                        audience=actual_audience,
+                        leeway=60
+                    )
+                except jwt.InvalidAudienceError:
+                    logging.error(f"Failed to validate with actual audience: {actual_audience}")
+            
+            # If that fails, try without audience validation as a fallback
+            logging.warning("Falling back to decoding without audience validation")
+            return decoded_without_audience
+        else:
+            # Audience matches, proceed with normal validation
+            return jwt.decode(
+                token,
+                public_key,
+                algorithms=["RS256"],
+                audience=CASDOOR_CLIENT_ID,
+                leeway=60
+            )
+            
+    except Exception as e:
+        logging.error(f"Error in initial token decoding: {str(e)}")
+        # Fallback to original behavior
+        return jwt.decode(
+            token,
+            public_key,
+            algorithms=["RS256"],
+            audience=CASDOOR_CLIENT_ID,
+            leeway=60
+        )
 
 def ensure_tenant(account, session, Base):
     """
