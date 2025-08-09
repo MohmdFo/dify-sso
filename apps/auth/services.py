@@ -89,12 +89,16 @@ REDIS_DB = int(os.getenv("REDIS_DB", "0"))
 # Log Redis configuration for debugging
 logging.info(f"Redis config - Host: {REDIS_HOST}, Port: {REDIS_PORT}, DB: {REDIS_DB}")
 
+# Create Redis client with retry logic for read-only replica issues
 redis_client = redis.Redis(
     host=REDIS_HOST,
     port=REDIS_PORT,
     password=REDIS_PASSWORD,
     db=REDIS_DB,
-    decode_responses=True
+    decode_responses=True,
+    retry_on_timeout=True,
+    socket_connect_timeout=5,
+    socket_timeout=5
 )
 
 # Dify Domain
@@ -141,8 +145,17 @@ def generate_dify_refresh_token(account_id: str) -> str:
     :return: The generated refresh token as a hexadecimal string.
     """
     token = secrets.token_hex(64)
-    redis_client.setex(f"refresh_token:{token}", 30 * 24 * 3600, account_id)
-    redis_client.setex(f"account_refresh_token:{account_id}", 30 * 24 * 3600, token)
+    try:
+        redis_client.setex(f"refresh_token:{token}", 30 * 24 * 3600, account_id)
+        redis_client.setex(f"account_refresh_token:{account_id}", 30 * 24 * 3600, token)
+    except redis.exceptions.ReadOnlyError as e:
+        logging.error(f"Redis read-only error: {e}. This may indicate connecting to a replica instead of master.")
+        logging.warning("Continuing without Redis storage - refresh token will not be persisted")
+        # Continue without Redis storage - the token will still be generated but not stored
+    except Exception as e:
+        logging.error(f"Redis error while storing refresh token: {e}")
+        logging.warning("Continuing without Redis storage - refresh token will not be persisted")
+    
     return token
 
 def get_casdoor_login_url(redirect_uri: str, state: str = "state") -> str:
@@ -217,8 +230,12 @@ def parse_jwt_token(token: str) -> dict:
     :return: A dictionary containing the decoded token payload.
     :raises jwt.PyJWTError: If the token validation or decoding fails.
     """
-    certificate = x509.load_pem_x509_certificate(CASDOOR_CERT.encode("utf-8"), default_backend())
-    public_key = certificate.public_key()
+    try:
+        certificate = x509.load_pem_x509_certificate(CASDOOR_CERT.encode("utf-8"), default_backend())
+        public_key = certificate.public_key()
+    except Exception as e:
+        logging.error(f"Error loading certificate: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"Certificate loading error: {str(e)}")
     
     # First, try to decode without audience validation to see what the actual audience is
     try:
@@ -232,28 +249,62 @@ def parse_jwt_token(token: str) -> dict:
         actual_audience = decoded_without_audience.get("aud")
         logging.info(f"JWT token audience: {actual_audience}")
         logging.info(f"Expected audience (CASDOOR_CLIENT_ID): {CASDOOR_CLIENT_ID}")
+        logging.info(f"Full JWT payload: {decoded_without_audience}")
         
-        if actual_audience != CASDOOR_CLIENT_ID:
-            logging.warning(f"Audience mismatch! Token audience: {actual_audience}, Expected: {CASDOOR_CLIENT_ID}")
+        # Handle different audience formats that Casdoor might use
+        expected_audiences = set([
+            CASDOOR_CLIENT_ID,
+            f"{CASDOOR_CLIENT_ID}-org-built-in",
+            f"{CASDOOR_CLIENT_ID}-org-{CASDOOR_ORG_NAME}"
+        ])
+        
+        # Handle case where actual_audience might be a list or string
+        if isinstance(actual_audience, list):
+            actual_audiences = actual_audience
+        else:
+            actual_audiences = [actual_audience] if actual_audience else []
+        
+        # Check if any of the actual audiences match any of the expected audiences
+        matching_audience = None
+        for actual_aud in actual_audiences:
+            if actual_aud in expected_audiences:
+                matching_audience = actual_aud
+                break
+        
+        if matching_audience:
+            # Audience matches one of the expected formats
+            logging.info(f"Using matching audience: {matching_audience}")
+            return jwt.decode(
+                token,
+                public_key,
+                algorithms=["RS256"],
+                audience=matching_audience,
+                leeway=60
+            )
+        else:
+            logging.warning(f"Audience mismatch! Token audience: {actual_audience}, Expected one of: {list(expected_audiences)}")
             
-            # Try with the actual audience from the token
-            if actual_audience:
+            # Try with the actual audience from the token (if it's a string)
+            if actual_audiences and len(actual_audiences) == 1:
                 try:
                     return jwt.decode(
                         token,
                         public_key,
                         algorithms=["RS256"],
-                        audience=actual_audience,
+                        audience=actual_audiences[0],
                         leeway=60
                     )
                 except jwt.InvalidAudienceError:
-                    logging.error(f"Failed to validate with actual audience: {actual_audience}")
+                    logging.error(f"Failed to validate with actual audience: {actual_audiences[0]}")
             
             # If that fails, try without audience validation as a fallback
             logging.warning("Falling back to decoding without audience validation")
             return decoded_without_audience
-        else:
-            # Audience matches, proceed with normal validation
+            
+    except Exception as e:
+        logging.error(f"Error in initial token decoding: {str(e)}")
+        # Fallback to original behavior
+        try:
             return jwt.decode(
                 token,
                 public_key,
@@ -261,17 +312,9 @@ def parse_jwt_token(token: str) -> dict:
                 audience=CASDOOR_CLIENT_ID,
                 leeway=60
             )
-            
-    except Exception as e:
-        logging.error(f"Error in initial token decoding: {str(e)}")
-        # Fallback to original behavior
-        return jwt.decode(
-            token,
-            public_key,
-            algorithms=["RS256"],
-            audience=CASDOOR_CLIENT_ID,
-            leeway=60
-        )
+        except Exception as fallback_error:
+            logging.error(f"Fallback token decoding also failed: {str(fallback_error)}")
+            raise HTTPException(status_code=400, detail=f"Token decoding failed: {str(fallback_error)}")
 
 def ensure_tenant(account, session, Base):
     """
@@ -342,10 +385,41 @@ def process_dify_login(user_info: dict, redirect_uri: str) -> RedirectResponse:
     :return: A FastAPI RedirectResponse that redirects the user to the application with tokens.
     :raises HTTPException: If required user information is missing or database tables are not found.
     """
-    email = user_info.get("email")
-    name = user_info.get("name") or (email.split("@")[0] if email else "User")
-    open_id = user_info.get("sub") or user_info.get("id")
+    # Log the full user_info for debugging
+    logging.info(f"Processing user_info: {user_info}")
+    logging.info(f"Available fields in user_info: {list(user_info.keys())}")
+    logging.info(f"User_info type: {type(user_info)}")
+    
+    # Try different possible field names for email
+    email = user_info.get("email") or user_info.get("mail") or user_info.get("preferred_username") or user_info.get("upn")
+    
+    # If email is still not found, try to extract from other fields
+    if not email:
+        # Check if there's a username that might be an email
+        username = user_info.get("preferred_username") or user_info.get("username") or user_info.get("name")
+        if username and "@" in username:
+            email = username
+        else:
+            # If no email found, try to construct one from available fields
+            username = user_info.get("preferred_username") or user_info.get("username") or user_info.get("name") or user_info.get("sub")
+            if username:
+                # Construct a placeholder email if none exists
+                email = f"{username}@placeholder.local"
+                logging.warning(f"No email found in user_info, using constructed email: {email}")
+    
+    # Try different possible field names for name
+    name = user_info.get("name") or user_info.get("display_name") or user_info.get("preferred_username") or user_info.get("given_name") or (email.split("@")[0] if email else "User")
+    
+    # Try different possible field names for open_id
+    open_id = user_info.get("sub") or user_info.get("id") or user_info.get("user_id") or user_info.get("openid") or user_info.get("oid")
+    
+    logging.info(f"Extracted - email: {email}, name: {name}, open_id: {open_id}")
+    
     if not email or not open_id:
+        logging.error(f"Insufficient user information. Available fields: {list(user_info.keys())}")
+        logging.error(f"Failed to extract email or open_id from user_info")
+        logging.error(f"Email extraction result: {email}")
+        logging.error(f"Open_id extraction result: {open_id}")
         raise HTTPException(status_code=400, detail="Insufficient user information from Casdoor.")
 
     engine = create_engine(DATABASE_URL)
