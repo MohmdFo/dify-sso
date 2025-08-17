@@ -110,8 +110,16 @@ def callback(request: Request):
         raise HTTPException(status_code=400, detail=f"Error parsing token: {str(e)}")
 
     # Load DIFY_DOMAIN from environment variables
-    dify_domain = os.getenv("DIFY_DOMAIN", "http://dify.ai-lab.ir")
-    redirect_uri = f"http://{dify_domain}" if not dify_domain.startswith(("http://", "https://")) else dify_domain
+    dify_domain = os.getenv("DIFY_DOMAIN", "dify.ai-lab.ir")
+    
+    # Ensure proper URL construction
+    if dify_domain.startswith(("http://", "https://")):
+        redirect_uri = dify_domain
+    else:
+        # Default to https if no protocol specified
+        redirect_uri = f"https://{dify_domain}"
+    
+    logging.info(f"Redirecting to Dify domain: {redirect_uri}")
 
     # Process login and redirect with tokens – mimic Dify's SSO flow.
     return process_dify_login(user_info, redirect_uri=redirect_uri)

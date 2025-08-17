@@ -444,7 +444,10 @@ def process_dify_login(user_info: dict, redirect_uri: str) -> RedirectResponse:
             status="active",
             created_at=datetime.datetime.utcnow(),
             updated_at=datetime.datetime.utcnow(),
-            initialized_at=datetime.datetime.utcnow()
+            initialized_at=datetime.datetime.utcnow(),
+            interface_language="fa-IR",
+            interface_theme="light",
+            timezone="Asia/Tehran"
         )
         session.add(account)
         session.commit()
@@ -483,25 +486,40 @@ def process_dify_login(user_info: dict, redirect_uri: str) -> RedirectResponse:
     redirect_url = f"{redirect_uri}?access_token={console_token}&refresh_token={refresh_token}"
     response = RedirectResponse(url=redirect_url, status_code=302)
 
+    # Extract domain from redirect_uri for cookie settings
+    from urllib.parse import urlparse
+    parsed_url = urlparse(redirect_uri)
+    cookie_domain = parsed_url.hostname
+    
+    # Set secure flag based on protocol
+    is_secure = parsed_url.scheme == 'https'
+    
+    logging.info(f"Setting cookies for domain: {cookie_domain}, secure: {is_secure}")
+
     response.set_cookie(
         key="console_token",
         value=console_token,
         httponly=True,
-        secure=False,  # Change to True if using HTTPS
+        secure=is_secure,  # Use HTTPS if the redirect URL uses HTTPS
         max_age=60*60,  # 1 hour
-        domain=DIFY_DOMAIN,
-        path="/"
+        domain=cookie_domain,
+        path="/",
+        samesite="lax"  # Allow cross-site requests for SSO
     )
     response.set_cookie(
         key="refresh_token",
         value=refresh_token,
         httponly=True,
-        secure=False,
+        secure=is_secure,
         max_age=30*24*3600,  # 30 days
-        domain=DIFY_DOMAIN,
-        path="/"
+        domain=cookie_domain,
+        path="/",
+        samesite="lax"  # Allow cross-site requests for SSO
     )
 
     session.close()
     logging.info(f"Redirecting user to {redirect_url} with tokens.")
+    logging.info(f"Console token: {console_token}")
+    logging.info(f"Refresh token: {refresh_token}")
+    logging.info(f"Account ID: {account_id}")
     return response
