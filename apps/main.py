@@ -1,14 +1,18 @@
 # apps/main.py
 
 import logging
+
 from fastapi import FastAPI
 from fastapi_pagination import add_pagination
 from fastapi_versioning import VersionedFastAPI
 
-from apps.core.routers.health import router as health_router
 from apps.auth.routers import router as dify_auth_router
+from apps.core.routers.health import router as health_router
 from apps.metrics import metrics_router, setup_metrics
-from apps.metrics.middleware import PrometheusMetricsMiddleware, MetricsContextMiddleware
+from apps.metrics.middleware import (
+    MetricsContextMiddleware,
+    PrometheusMetricsMiddleware,
+)
 
 # Initialize logging
 logging.basicConfig(level=logging.INFO)
@@ -33,11 +37,14 @@ app.include_router(metrics_router, tags=["Monitoring"])
 add_pagination(app)
 
 # API Versioning: endpoints will be available under /v1, /v2, etc.
-app = VersionedFastAPI(app,
-                       version_format="{major}",
-                       prefix_format="/v{major}",
-                       enable_latest=True,
-                       default_version=(1, 0))
+app = VersionedFastAPI(
+    app,
+    version_format="{major}",
+    prefix_format="/v{major}",
+    enable_latest=True,
+    default_version=(1, 0),
+)
+
 
 @app.on_event("startup")
 async def startup_event():
@@ -49,6 +56,7 @@ async def startup_event():
     except Exception as exc:
         logger.error(f"Failed to initialize metrics system: {exc}")
         # Don't fail startup for metrics issues
+
 
 @app.on_event("shutdown")
 async def shutdown_event():
