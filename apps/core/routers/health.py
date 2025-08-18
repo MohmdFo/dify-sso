@@ -5,7 +5,8 @@ from loguru import logger
 
 router = APIRouter()
 
-@router.get('/')
+
+@router.get("/")
 def welcome_message():
     return {
         "message": "Welcome to Dify SSO Gateway!",
@@ -13,11 +14,11 @@ def welcome_message():
             "/v1/docs",
             "/v2/docs",
         ],
-        "status": "healthy"
+        "status": "healthy",
     }
 
 
-@router.get('/version')
+@router.get("/version")
 def last_version():
     return {
         "versions": [
