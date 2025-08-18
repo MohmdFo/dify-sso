@@ -12,23 +12,23 @@ Casdoor OAuth, token management, and tenant/account handling. It includes functi
 Environment variables are used to configure credentials, database, and Redis connections.
 """
 
-import os
-import urllib.parse
-import requests
-import jwt
-import secrets
 import datetime
 import logging
-import redis
-from dotenv import load_dotenv
+import os
+import secrets
+import urllib.parse
 
-from fastapi import HTTPException
-from fastapi.responses import RedirectResponse
+import jwt
+import redis
+import requests
 from cryptography import x509
 from cryptography.hazmat.backends import default_backend
+from dotenv import load_dotenv
+from fastapi import HTTPException
+from fastapi.responses import RedirectResponse
+from sqlalchemy import create_engine
 from sqlalchemy.ext.automap import automap_base
 from sqlalchemy.orm import sessionmaker
-from sqlalchemy import create_engine
 
 load_dotenv()
 
@@ -63,7 +63,9 @@ if not CASDOOR_APP_NAME:
     raise RuntimeError("CASDOOR_APP_NAME environment variable is not set.")
 
 # Log Casdoor configuration for debugging
-logging.info(f"Casdoor config - Endpoint: {CASDOOR_ENDPOINT}, Client ID: {CASDOOR_CLIENT_ID}, Org: {CASDOOR_ORG_NAME}, App: {CASDOOR_APP_NAME}")
+logging.info(
+    f"Casdoor config - Endpoint: {CASDOOR_ENDPOINT}, Client ID: {CASDOOR_CLIENT_ID}, Org: {CASDOOR_ORG_NAME}, App: {CASDOOR_APP_NAME}"
+)
 
 # Database connection details
 DB_USER = os.getenv("DB_USER", "postgres")
@@ -73,7 +75,9 @@ DB_PORT = os.getenv("DB_PORT", "5432")
 DB_NAME = os.getenv("DB_NAME", "dify")
 
 # Log database configuration for debugging
-logging.info(f"Database config - User: {DB_USER}, Host: {DB_HOST}, Port: {DB_PORT}, DB: {DB_NAME}")
+logging.info(
+    f"Database config - User: {DB_USER}, Host: {DB_HOST}, Port: {DB_PORT}, DB: {DB_NAME}"
+)
 
 DATABASE_URL = f"postgresql://{DB_USER}:{DB_PASSWORD}@{DB_HOST}:{DB_PORT}/{DB_NAME}"
 
@@ -98,14 +102,17 @@ redis_client = redis.Redis(
     decode_responses=True,
     retry_on_timeout=True,
     socket_connect_timeout=5,
-    socket_timeout=5
+    socket_timeout=5,
 )
 
 # Dify Domain
 
 DIFY_DOMAIN = os.getenv("DIFY_DOMAIN")
 
-def generate_dify_access_token(account_id: str, expire_minutes: int = 60, edition: str = "dify") -> str:
+
+def generate_dify_access_token(
+    account_id: str, expire_minutes: int = 60, edition: str = "dify"
+) -> str:
     """
     Generate a Dify-style access token (JWT) for the given account.
 
@@ -114,7 +121,7 @@ def generate_dify_access_token(account_id: str, expire_minutes: int = 60, editio
     - exp: The expiration time (current UTC time + expire_minutes).
     - iss: Issuer, set as "SELF_HOSTED".
     - sub: Subject, set as "Console API Passport".
-    
+
     :param account_id: Unique identifier of the user's account.
     :param expire_minutes: The token's expiration time in minutes. Defaults to 60.
     :param edition: A custom field indicating the edition (e.g., "dify"). Defaults to "dify".
@@ -125,12 +132,13 @@ def generate_dify_access_token(account_id: str, expire_minutes: int = 60, editio
         "user_id": account_id,
         "exp": int(exp_dt.timestamp()),
         "iss": "SELF_HOSTED",
-        "sub": "Console API Passport"
+        "sub": "Console API Passport",
     }
     token = jwt.encode(payload, SECRET_KEY, algorithm="HS256")
     if isinstance(token, bytes):
         token = token.decode("utf-8")
     return token
+
 
 def generate_dify_refresh_token(account_id: str) -> str:
     """
@@ -140,7 +148,7 @@ def generate_dify_refresh_token(account_id: str) -> str:
     then stores it in Redis with two keys:
       - "refresh_token:<token>": maps to the account ID (expires in 30 days)
       - "account_refresh_token:<account_id>": maps to the token (expires in 30 days)
-    
+
     :param account_id: Unique identifier of the user's account.
     :return: The generated refresh token as a hexadecimal string.
     """
@@ -149,14 +157,21 @@ def generate_dify_refresh_token(account_id: str) -> str:
         redis_client.setex(f"refresh_token:{token}", 30 * 24 * 3600, account_id)
         redis_client.setex(f"account_refresh_token:{account_id}", 30 * 24 * 3600, token)
     except redis.exceptions.ReadOnlyError as e:
-        logging.error(f"Redis read-only error: {e}. This may indicate connecting to a replica instead of master.")
-        logging.warning("Continuing without Redis storage - refresh token will not be persisted")
+        logging.error(
+            f"Redis read-only error: {e}. This may indicate connecting to a replica instead of master."
+        )
+        logging.warning(
+            "Continuing without Redis storage - refresh token will not be persisted"
+        )
         # Continue without Redis storage - the token will still be generated but not stored
     except Exception as e:
         logging.error(f"Redis error while storing refresh token: {e}")
-        logging.warning("Continuing without Redis storage - refresh token will not be persisted")
-    
+        logging.warning(
+            "Continuing without Redis storage - refresh token will not be persisted"
+        )
+
     return token
+
 
 def get_casdoor_login_url(redirect_uri: str, state: str = "state") -> str:
     """
@@ -177,6 +192,7 @@ def get_casdoor_login_url(redirect_uri: str, state: str = "state") -> str:
     query_string = urllib.parse.urlencode(params)
     return f"{base_url}/login/oauth/authorize?{query_string}"
 
+
 def get_casdoor_signup_url(redirect_uri: str, state: str = "state") -> str:
     """
     Construct the Casdoor OAuth signup URL.
@@ -195,6 +211,7 @@ def get_casdoor_signup_url(redirect_uri: str, state: str = "state") -> str:
     }
     query_string = urllib.parse.urlencode(params)
     return f"{base_url}/signup/oauth/authorize?{query_string}"
+
 
 def get_oauth_token(code: str) -> dict:
     """
@@ -219,6 +236,7 @@ def get_oauth_token(code: str) -> dict:
         raise HTTPException(status_code=400, detail="Failed to obtain token")
     return response.json()
 
+
 def parse_jwt_token(token: str) -> dict:
     """
     Verify and decode the provided JWT token using the Casdoor certificate.
@@ -231,12 +249,16 @@ def parse_jwt_token(token: str) -> dict:
     :raises jwt.PyJWTError: If the token validation or decoding fails.
     """
     try:
-        certificate = x509.load_pem_x509_certificate(CASDOOR_CERT.encode("utf-8"), default_backend())
+        certificate = x509.load_pem_x509_certificate(
+            CASDOOR_CERT.encode("utf-8"), default_backend()
+        )
         public_key = certificate.public_key()
     except Exception as e:
         logging.error(f"Error loading certificate: {str(e)}")
-        raise HTTPException(status_code=500, detail=f"Certificate loading error: {str(e)}")
-    
+        raise HTTPException(
+            status_code=500, detail=f"Certificate loading error: {str(e)}"
+        )
+
     # First, try to decode without audience validation to see what the actual audience is
     try:
         decoded_without_audience = jwt.decode(
@@ -244,33 +266,35 @@ def parse_jwt_token(token: str) -> dict:
             public_key,
             algorithms=["RS256"],
             options={"verify_aud": False},
-            leeway=60
+            leeway=60,
         )
         actual_audience = decoded_without_audience.get("aud")
         logging.info(f"JWT token audience: {actual_audience}")
         logging.info(f"Expected audience (CASDOOR_CLIENT_ID): {CASDOOR_CLIENT_ID}")
         logging.info(f"Full JWT payload: {decoded_without_audience}")
-        
+
         # Handle different audience formats that Casdoor might use
-        expected_audiences = set([
-            CASDOOR_CLIENT_ID,
-            f"{CASDOOR_CLIENT_ID}-org-built-in",
-            f"{CASDOOR_CLIENT_ID}-org-{CASDOOR_ORG_NAME}"
-        ])
-        
+        expected_audiences = set(
+            [
+                CASDOOR_CLIENT_ID,
+                f"{CASDOOR_CLIENT_ID}-org-built-in",
+                f"{CASDOOR_CLIENT_ID}-org-{CASDOOR_ORG_NAME}",
+            ]
+        )
+
         # Handle case where actual_audience might be a list or string
         if isinstance(actual_audience, list):
             actual_audiences = actual_audience
         else:
             actual_audiences = [actual_audience] if actual_audience else []
-        
+
         # Check if any of the actual audiences match any of the expected audiences
         matching_audience = None
         for actual_aud in actual_audiences:
             if actual_aud in expected_audiences:
                 matching_audience = actual_aud
                 break
-        
+
         if matching_audience:
             # Audience matches one of the expected formats
             logging.info(f"Using matching audience: {matching_audience}")
@@ -279,11 +303,13 @@ def parse_jwt_token(token: str) -> dict:
                 public_key,
                 algorithms=["RS256"],
                 audience=matching_audience,
-                leeway=60
+                leeway=60,
             )
         else:
-            logging.warning(f"Audience mismatch! Token audience: {actual_audience}, Expected one of: {list(expected_audiences)}")
-            
+            logging.warning(
+                f"Audience mismatch! Token audience: {actual_audience}, Expected one of: {list(expected_audiences)}"
+            )
+
             # Try with the actual audience from the token (if it's a string)
             if actual_audiences and len(actual_audiences) == 1:
                 try:
@@ -292,15 +318,17 @@ def parse_jwt_token(token: str) -> dict:
                         public_key,
                         algorithms=["RS256"],
                         audience=actual_audiences[0],
-                        leeway=60
+                        leeway=60,
                     )
                 except jwt.InvalidAudienceError:
-                    logging.error(f"Failed to validate with actual audience: {actual_audiences[0]}")
-            
+                    logging.error(
+                        f"Failed to validate with actual audience: {actual_audiences[0]}"
+                    )
+
             # If that fails, try without audience validation as a fallback
             logging.warning("Falling back to decoding without audience validation")
             return decoded_without_audience
-            
+
     except Exception as e:
         logging.error(f"Error in initial token decoding: {str(e)}")
         # Fallback to original behavior
@@ -310,11 +338,14 @@ def parse_jwt_token(token: str) -> dict:
                 public_key,
                 algorithms=["RS256"],
                 audience=CASDOOR_CLIENT_ID,
-                leeway=60
+                leeway=60,
             )
         except Exception as fallback_error:
             logging.error(f"Fallback token decoding also failed: {str(fallback_error)}")
-            raise HTTPException(status_code=400, detail=f"Token decoding failed: {str(fallback_error)}")
+            raise HTTPException(
+                status_code=400, detail=f"Token decoding failed: {str(fallback_error)}"
+            )
+
 
 def ensure_tenant(account, session, Base):
     """
@@ -330,22 +361,30 @@ def ensure_tenant(account, session, Base):
     :return: The tenant object corresponding to the account.
     :raises HTTPException: If the necessary tables are not found in the schema.
     """
-    if "tenants" not in Base.classes.keys() or "tenant_account_joins" not in Base.classes.keys():
-        raise HTTPException(status_code=500, detail="Tenants or tenant_account_joins table not found in database schema.")
-    
+    if (
+        "tenants" not in Base.classes.keys()
+        or "tenant_account_joins" not in Base.classes.keys()
+    ):
+        raise HTTPException(
+            status_code=500,
+            detail="Tenants or tenant_account_joins table not found in database schema.",
+        )
+
     Tenant = Base.classes.tenants
     TenantAccountJoin = Base.classes.tenant_account_joins
-    
-    tenant = session.query(Tenant).join(
-        TenantAccountJoin,
-        Tenant.id == TenantAccountJoin.tenant_id
-    ).filter(TenantAccountJoin.account_id == account.id).first()
-    
+
+    tenant = (
+        session.query(Tenant)
+        .join(TenantAccountJoin, Tenant.id == TenantAccountJoin.tenant_id)
+        .filter(TenantAccountJoin.account_id == account.id)
+        .first()
+    )
+
     if not tenant:
         tenant = Tenant(
             name=f"{account.name}'s Workspace",
             created_at=datetime.datetime.utcnow(),
-            updated_at=datetime.datetime.utcnow()
+            updated_at=datetime.datetime.utcnow(),
         )
         session.add(tenant)
         session.commit()
@@ -355,19 +394,20 @@ def ensure_tenant(account, session, Base):
             role="owner",
             current=True,
             created_at=datetime.datetime.utcnow(),
-            updated_at=datetime.datetime.utcnow()
+            updated_at=datetime.datetime.utcnow(),
         )
         session.add(ta)
         session.commit()
         logging.info(f"Created new tenant {tenant.id} for account {account.id}")
     return tenant
 
+
 def process_dify_login(user_info: dict, redirect_uri: str) -> RedirectResponse:
     """
     Process the login flow using the user information obtained from Casdoor.
 
     This function performs the following steps:
-    
+
     1. Extracts necessary user information (email, name, open_id) from the provided user_info dictionary.
        It raises an HTTPException if essential details are missing.
     2. Connects to the PostgreSQL database using SQLAlchemy and reflects the schema.
@@ -379,7 +419,7 @@ def process_dify_login(user_info: dict, redirect_uri: str) -> RedirectResponse:
     6. Generates an access token and a refresh token.
     7. Constructs a redirect URL by appending the generated tokens as query parameters.
     8. Creates a RedirectResponse that includes setting cookies for the tokens.
-    
+
     :param user_info: Dictionary containing user information extracted from the JWT token.
     :param redirect_uri: The base URI to which the user will be redirected with tokens appended.
     :return: A FastAPI RedirectResponse that redirects the user to the application with tokens.
@@ -389,38 +429,70 @@ def process_dify_login(user_info: dict, redirect_uri: str) -> RedirectResponse:
     logging.info(f"Processing user_info: {user_info}")
     logging.info(f"Available fields in user_info: {list(user_info.keys())}")
     logging.info(f"User_info type: {type(user_info)}")
-    
+
     # Try different possible field names for email
-    email = user_info.get("email") or user_info.get("mail") or user_info.get("preferred_username") or user_info.get("upn")
-    
+    email = (
+        user_info.get("email")
+        or user_info.get("mail")
+        or user_info.get("preferred_username")
+        or user_info.get("upn")
+    )
+
     # If email is still not found, try to extract from other fields
     if not email:
         # Check if there's a username that might be an email
-        username = user_info.get("preferred_username") or user_info.get("username") or user_info.get("name")
+        username = (
+            user_info.get("preferred_username")
+            or user_info.get("username")
+            or user_info.get("name")
+        )
         if username and "@" in username:
             email = username
         else:
             # If no email found, try to construct one from available fields
-            username = user_info.get("preferred_username") or user_info.get("username") or user_info.get("name") or user_info.get("sub")
+            username = (
+                user_info.get("preferred_username")
+                or user_info.get("username")
+                or user_info.get("name")
+                or user_info.get("sub")
+            )
             if username:
                 # Construct a placeholder email if none exists
                 email = f"{username}@placeholder.local"
-                logging.warning(f"No email found in user_info, using constructed email: {email}")
-    
+                logging.warning(
+                    f"No email found in user_info, using constructed email: {email}"
+                )
+
     # Try different possible field names for name
-    name = user_info.get("name") or user_info.get("display_name") or user_info.get("preferred_username") or user_info.get("given_name") or (email.split("@")[0] if email else "User")
-    
+    name = (
+        user_info.get("name")
+        or user_info.get("display_name")
+        or user_info.get("preferred_username")
+        or user_info.get("given_name")
+        or (email.split("@")[0] if email else "User")
+    )
+
     # Try different possible field names for open_id
-    open_id = user_info.get("sub") or user_info.get("id") or user_info.get("user_id") or user_info.get("openid") or user_info.get("oid")
-    
+    open_id = (
+        user_info.get("sub")
+        or user_info.get("id")
+        or user_info.get("user_id")
+        or user_info.get("openid")
+        or user_info.get("oid")
+    )
+
     logging.info(f"Extracted - email: {email}, name: {name}, open_id: {open_id}")
-    
+
     if not email or not open_id:
-        logging.error(f"Insufficient user information. Available fields: {list(user_info.keys())}")
+        logging.error(
+            f"Insufficient user information. Available fields: {list(user_info.keys())}"
+        )
         logging.error(f"Failed to extract email or open_id from user_info")
         logging.error(f"Email extraction result: {email}")
         logging.error(f"Open_id extraction result: {open_id}")
-        raise HTTPException(status_code=400, detail="Insufficient user information from Casdoor.")
+        raise HTTPException(
+            status_code=400, detail="Insufficient user information from Casdoor."
+        )
 
     engine = create_engine(DATABASE_URL)
     Base = automap_base()
@@ -430,7 +502,9 @@ def process_dify_login(user_info: dict, redirect_uri: str) -> RedirectResponse:
 
     if "accounts" not in Base.classes.keys():
         session.close()
-        raise HTTPException(status_code=500, detail="Accounts table not found in database schema.")
+        raise HTTPException(
+            status_code=500, detail="Accounts table not found in database schema."
+        )
     Account = Base.classes.accounts
 
     account = session.query(Account).filter_by(email=email).first()
@@ -447,7 +521,7 @@ def process_dify_login(user_info: dict, redirect_uri: str) -> RedirectResponse:
             initialized_at=datetime.datetime.utcnow(),
             interface_language="fa-IR",
             interface_theme="light",
-            timezone="Asia/Tehran"
+            timezone="Asia/Tehran",
         )
         session.add(account)
         session.commit()
@@ -456,9 +530,15 @@ def process_dify_login(user_info: dict, redirect_uri: str) -> RedirectResponse:
 
     mapped_tables = [t.lower() for t in Base.classes.keys()]
     if "account_integrates" in mapped_tables:
-        actual_table_name = [t for t in Base.classes.keys() if t.lower() == "account_integrates"][0]
+        actual_table_name = [
+            t for t in Base.classes.keys() if t.lower() == "account_integrates"
+        ][0]
         AccountIntegrates = getattr(Base.classes, actual_table_name)
-        integrate = session.query(AccountIntegrates).filter_by(account_id=account_id, provider="casdoor").first()
+        integrate = (
+            session.query(AccountIntegrates)
+            .filter_by(account_id=account_id, provider="casdoor")
+            .first()
+        )
         if integrate:
             integrate.open_id = open_id
             logging.info(f"Updated account_integrates for account {account_id}.")
@@ -469,31 +549,38 @@ def process_dify_login(user_info: dict, redirect_uri: str) -> RedirectResponse:
                 open_id=open_id,
                 encrypted_token="",  # Satisfy NOT NULL constraint
                 created_at=datetime.datetime.utcnow(),
-                updated_at=datetime.datetime.utcnow()
+                updated_at=datetime.datetime.utcnow(),
             )
             session.add(new_integrate)
             logging.info(f"Created new account_integrates for account {account_id}.")
         session.commit()
     else:
         session.close()
-        raise HTTPException(status_code=500, detail="account_integrates table not found in database.")
+        raise HTTPException(
+            status_code=500, detail="account_integrates table not found in database."
+        )
 
     ensure_tenant(account, session, Base)
 
-    console_token = generate_dify_access_token(account_id, expire_minutes=60, edition="dify")
+    console_token = generate_dify_access_token(
+        account_id, expire_minutes=60, edition="dify"
+    )
     refresh_token = generate_dify_refresh_token(account_id)
 
-    redirect_url = f"{redirect_uri}?access_token={console_token}&refresh_token={refresh_token}"
+    redirect_url = (
+        f"{redirect_uri}?access_token={console_token}&refresh_token={refresh_token}"
+    )
     response = RedirectResponse(url=redirect_url, status_code=302)
 
     # Extract domain from redirect_uri for cookie settings
     from urllib.parse import urlparse
+
     parsed_url = urlparse(redirect_uri)
     cookie_domain = parsed_url.hostname
-    
+
     # Set secure flag based on protocol
-    is_secure = parsed_url.scheme == 'https'
-    
+    is_secure = parsed_url.scheme == "https"
+
     logging.info(f"Setting cookies for domain: {cookie_domain}, secure: {is_secure}")
 
     response.set_cookie(
@@ -501,20 +588,20 @@ def process_dify_login(user_info: dict, redirect_uri: str) -> RedirectResponse:
         value=console_token,
         httponly=True,
         secure=is_secure,  # Use HTTPS if the redirect URL uses HTTPS
-        max_age=60*60,  # 1 hour
+        max_age=60 * 60,  # 1 hour
         domain=cookie_domain,
         path="/",
-        samesite="lax"  # Allow cross-site requests for SSO
+        samesite="lax",  # Allow cross-site requests for SSO
     )
     response.set_cookie(
         key="refresh_token",
         value=refresh_token,
         httponly=True,
         secure=is_secure,
-        max_age=30*24*3600,  # 30 days
+        max_age=30 * 24 * 3600,  # 30 days
         domain=cookie_domain,
         path="/",
-        samesite="lax"  # Allow cross-site requests for SSO
+        samesite="lax",  # Allow cross-site requests for SSO
     )
 
     session.close()

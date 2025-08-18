@@ -1,22 +1,23 @@
 import logging
 import os
-from dotenv import load_dotenv
 
-from fastapi import APIRouter, Request, HTTPException
+from dotenv import load_dotenv
+from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import RedirectResponse
 
 from .services import (
-    get_casdoor_login_url, 
-    get_casdoor_signup_url, 
-    get_oauth_token, 
+    get_casdoor_login_url,
+    get_casdoor_signup_url,
+    get_oauth_token,
     parse_jwt_token,
-    process_dify_login
+    process_dify_login,
 )
 
 # Load environment variables from .env file
 load_dotenv()
 
 router = APIRouter()
+
 
 @router.get("/login", summary="Initiate Casdoor login")
 def login(request: Request):
@@ -25,7 +26,7 @@ def login(request: Request):
     generating the Casdoor login URL, and redirecting the client.
 
     The endpoint performs the following steps:
-    
+
     1. Uses the incoming request to dynamically build the callback URL via
        ``request.url_for("callback")``.
     2. Calls ``get_casdoor_login_url`` with the dynamically-generated callback URL
@@ -49,7 +50,7 @@ def signup(request: Request):
     generating the Casdoor signup URL, and redirecting the client.
 
     The endpoint performs the following steps:
-    
+
     1. Dynamically builds the callback URL from the incoming request using
        ``request.url_for("callback")``.
     2. Calls ``get_casdoor_signup_url`` to generate the Casdoor signup URL.
@@ -70,7 +71,7 @@ def callback(request: Request):
     Handle the OAuth callback from Casdoor after user authentication.
 
     This endpoint is responsible for:
-    
+
     1. Extracting the authorization code from the query parameters.
     2. Exchanging the authorization code for an OAuth token by calling
        ``get_oauth_token``.
@@ -82,7 +83,7 @@ def callback(request: Request):
        tokens appended as query parameters.
 
     :param request: The FastAPI Request object which must include a query parameter "code".
-    :raises HTTPException: 
+    :raises HTTPException:
         - If the "code" parameter is missing in the request.
         - If the token response does not contain an "id_token".
         - If parsing the JWT token fails.
@@ -92,7 +93,7 @@ def callback(request: Request):
     code = request.query_params.get("code")
     if not code:
         raise HTTPException(status_code=400, detail="Missing authorization code")
-    
+
     logging.info(f"Received callback with code: {code}")
 
     token_info = get_oauth_token(code)
@@ -111,14 +112,14 @@ def callback(request: Request):
 
     # Load DIFY_DOMAIN from environment variables
     dify_domain = os.getenv("DIFY_DOMAIN", "dify.ai-lab.ir")
-    
+
     # Ensure proper URL construction
     if dify_domain.startswith(("http://", "https://")):
         redirect_uri = dify_domain
     else:
         # Default to https if no protocol specified
         redirect_uri = f"https://{dify_domain}"
-    
+
     logging.info(f"Redirecting to Dify domain: {redirect_uri}")
 
     # Process login and redirect with tokens – mimic Dify's SSO flow.
