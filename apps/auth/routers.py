@@ -1,5 +1,6 @@
 import logging
 import os
+import time
 
 from dotenv import load_dotenv
 from fastapi import APIRouter, HTTPException, Request
@@ -124,3 +125,75 @@ def callback(request: Request):
 
     # Process login and redirect with tokens – mimic Dify's SSO flow.
     return process_dify_login(user_info, redirect_uri=redirect_uri)
+
+
+@router.get("/status", summary="Check authentication status (public)")
+def auth_status_public(request: Request):
+    """
+    Check the current authentication status of the user (public endpoint).
+    
+    This endpoint does not require authentication and can be used to check
+    if authentication tokens are present in the request.
+    
+    :param request: The FastAPI Request object.
+    :return: JSON response with authentication status.
+    """
+    # Check cookies and headers
+    cookie_token = request.cookies.get("console_token")
+    auth_header = request.headers.get("Authorization")
+    
+    response_data = {
+        "endpoint": "public_status",
+        "has_cookie_token": cookie_token is not None,
+        "has_auth_header": auth_header is not None,
+        "cookie_token_prefix": cookie_token[:10] + "..." if cookie_token else None,
+        "timestamp": time.time(),
+    }
+    
+    if cookie_token or auth_header:
+        response_data["message"] = "Authentication tokens found in request"
+    else:
+        response_data["message"] = "No authentication tokens found"
+    
+    logging.info(f"Public auth status check: {response_data}")
+    return response_data
+
+
+@router.get("/status/protected", summary="Check authentication status (protected)")
+def auth_status_protected(request: Request):
+    """
+    Check the current authentication status of the user (protected endpoint).
+    
+    This endpoint requires authentication and will be processed by the
+    automatic session validation middleware. Use this to test that the
+    middleware is working correctly.
+    
+    :param request: The FastAPI Request object.
+    :return: JSON response with authentication status.
+    """
+    # Get user info from request state (set by middleware)
+    user_id = getattr(request.state, 'user_id', None)
+    token = getattr(request.state, 'token', None)
+    
+    # Also check cookies and headers
+    cookie_token = request.cookies.get("console_token")
+    auth_header = request.headers.get("Authorization")
+    
+    response_data = {
+        "endpoint": "protected_status",
+        "authenticated": user_id is not None,
+        "user_id": user_id,
+        "has_token_in_state": token is not None,
+        "has_cookie_token": cookie_token is not None,
+        "has_auth_header": auth_header is not None,
+        "middleware_processed": hasattr(request.state, 'user_id'),
+        "timestamp": time.time(),
+    }
+    
+    if user_id:
+        response_data["message"] = f"User {user_id} is authenticated and session is valid with Casdoor"
+    else:
+        response_data["message"] = "User is not authenticated or session has expired"
+    
+    logging.info(f"Protected auth status check: {response_data}")
+    return response_data

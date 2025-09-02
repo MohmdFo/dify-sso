@@ -7,6 +7,7 @@ from fastapi_pagination import add_pagination
 from fastapi_versioning import VersionedFastAPI
 
 from apps.auth.routers import router as dify_auth_router
+from apps.auth.webhooks import router as webhook_router
 from apps.core.routers.health import router as health_router
 from apps.metrics import metrics_router, setup_metrics
 from apps.metrics.middleware import (
@@ -30,6 +31,7 @@ app.add_middleware(MetricsContextMiddleware)
 
 # Include the dify_auth endpoints with a prefix and tag
 app.include_router(dify_auth_router, prefix="/auth", tags=["Authentication"])
+app.include_router(webhook_router, prefix="/auth", tags=["Webhooks"])
 app.include_router(health_router, tags=["Health"])
 app.include_router(metrics_router, tags=["Monitoring"])
 

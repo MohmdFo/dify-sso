@@ -173,6 +173,38 @@ def generate_dify_refresh_token(account_id: str) -> str:
     return token
 
 
+def clear_user_tokens(user_id: str) -> bool:
+    """
+    Clear user tokens from Redis when they're logged out from Casdoor.
+
+    This function removes both the refresh token mapping and the account-to-token mapping
+    from Redis, effectively invalidating the user's session.
+
+    :param user_id: Unique identifier of the user's account.
+    :return: True if tokens were cleared successfully, False otherwise.
+    """
+    try:
+        # Get the current refresh token for this user
+        current_token = redis_client.get(f"account_refresh_token:{user_id}")
+        
+        if current_token:
+            # Delete both mappings
+            redis_client.delete(f"refresh_token:{current_token}")
+            redis_client.delete(f"account_refresh_token:{user_id}")
+            logging.info(f"Successfully cleared tokens for user {user_id}")
+            return True
+        else:
+            logging.warning(f"No active session found for user {user_id}")
+            return True  # Consider it successful if no session exists
+            
+    except redis.exceptions.ReadOnlyError as e:
+        logging.error(f"Redis read-only error during token clearing: {e}")
+        return False
+    except Exception as e:
+        logging.error(f"Error clearing tokens for user {user_id}: {e}")
+        return False
+
+
 def get_casdoor_login_url(redirect_uri: str, state: str = "state") -> str:
     """
     Construct the Casdoor OAuth login URL.
