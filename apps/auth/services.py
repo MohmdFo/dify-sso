@@ -169,21 +169,37 @@ def generate_dify_refresh_token(account_id: str) -> str:
     :return: The generated refresh token as a hexadecimal string.
     """
     token = secrets.token_hex(64)
+    logging.info(f"🔑 Generating refresh token for account {account_id}")
+    logging.info(f"🔑 Generated token: {token[:20]}...")
+    
     try:
+        logging.info(f"💾 Storing refresh token in Redis for account {account_id}")
         redis_client.setex(f"refresh_token:{token}", 30 * 24 * 3600, account_id)
         redis_client.setex(f"account_refresh_token:{account_id}", 30 * 24 * 3600, token)
+        
+        # Verify storage
+        stored_token = redis_client.get(f"account_refresh_token:{account_id}")
+        stored_account = redis_client.get(f"refresh_token:{token}")
+        
+        if stored_token == token and stored_account == account_id:
+            logging.info(f"✅ Successfully stored refresh token for account {account_id}")
+        else:
+            logging.error(f"❌ Token storage verification failed for account {account_id}")
+            logging.error(f"   Expected token: {token[:20]}..., Got: {stored_token[:20] if stored_token else 'None'}...")
+            logging.error(f"   Expected account: {account_id}, Got: {stored_account}")
+            
     except redis.exceptions.ReadOnlyError as e:
         logging.error(
-            f"Redis read-only error: {e}. This may indicate connecting to a replica instead of master."
+            f"❌ Redis read-only error: {e}. This may indicate connecting to a replica instead of master."
         )
         logging.warning(
-            "Continuing without Redis storage - refresh token will not be persisted"
+            "⚠️  Continuing without Redis storage - refresh token will not be persisted"
         )
         # Continue without Redis storage - the token will still be generated but not stored
     except Exception as e:
-        logging.error(f"Redis error while storing refresh token: {e}")
+        logging.error(f"❌ Redis error while storing refresh token for account {account_id}: {e}")
         logging.warning(
-            "Continuing without Redis storage - refresh token will not be persisted"
+            "⚠️  Continuing without Redis storage - refresh token will not be persisted"
         )
 
     return token

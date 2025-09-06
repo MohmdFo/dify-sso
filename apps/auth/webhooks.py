@@ -71,6 +71,11 @@ def get_user_tokens_from_redis(user_identifier: str) -> Dict[str, str]:
                 return tokens
             else:
                 logging.warning(f"⚠️  No refresh token found in Redis for account {account_id}")
+                # Check if there are any tokens for this account with a different pattern
+                all_keys = redis_client.keys("*")
+                account_related_keys = [key for key in all_keys if account_id in key]
+                if account_related_keys:
+                    logging.info(f"🔍 Found {len(account_related_keys)} keys containing account ID: {account_related_keys}")
         else:
             logging.warning(f"⚠️  No account found in database for email: {user_identifier}")
         
@@ -285,15 +290,24 @@ async def handle_casdoor_webhook(request: Request):
         logging.info(f"🔍 Looking up tokens for user: {user_identifier}")
         tokens = get_user_tokens_from_redis(user_identifier)
         
+        account_id = None
+        
         if not tokens:
             logging.warning(f"⚠️  No tokens found for user {user_identifier}")
-            return {"status": "warning", "message": "No active session found for user"}
+            # Even if no tokens found, we can still try to logout if we have the user email
+            logging.info(f"🔍 Trying direct account lookup for user: {user_identifier}")
+            account_id = get_account_id_by_email(user_identifier)
+            
+            if not account_id:
+                logging.warning(f"❌ No account found in database for user: {user_identifier}")
+                return {"status": "warning", "message": "No active session found for user"}
+                
+            logging.info(f"✅ Found account ID via direct lookup: {account_id}")
+        else:
+            logging.info(f"✅ Found tokens for user {user_identifier}: {list(tokens.keys())}")
+            account_id = tokens.get('account_id')
         
-        logging.info(f"✅ Found tokens for user {user_identifier}: {list(tokens.keys())}")
-        
-        # We need to generate an access token to call Dify logout
-        # Since we have the account_id, we can generate a temporary access token
-        account_id = tokens.get('account_id')
+        # Generate access token for logout (whether we found tokens or not)
         if account_id:
             logging.info(f"🎫 Generating temporary access token for account: {account_id}")
             # Import here to avoid circular imports
@@ -309,32 +323,41 @@ async def handle_casdoor_webhook(request: Request):
             logging.info(f"🎯 Dify logout result: {'SUCCESS' if logout_success else 'FAILED'}")
             
             if logout_success:
-                # Clean up tokens from Redis
-                refresh_token = tokens.get('refresh_token')
-                if refresh_token:
-                    logging.info(f"🧹 Cleaning up tokens for account {account_id}")
-                    cleanup_user_tokens(account_id, refresh_token)
-                    logging.info(f"✅ Token cleanup completed")
+                # Clean up tokens from Redis (only if we had tokens)
+                if tokens:
+                    refresh_token = tokens.get('refresh_token')
+                    if refresh_token:
+                        logging.info(f"🧹 Cleaning up tokens for account {account_id}")
+                        cleanup_user_tokens(account_id, refresh_token)
+                        logging.info(f"✅ Token cleanup completed")
+                    else:
+                        logging.info(f"ℹ️  No refresh token to clean up")
+                else:
+                    logging.info(f"ℹ️  No session tokens to clean up (direct logout)")
                 
-                logging.info(f"🎉 Successfully processed logout for user {user_identifier}")
+                session_status = "active session" if tokens else "no active session"
+                logging.info(f"🎉 Successfully processed logout for user {user_identifier} ({session_status})")
                 return {
                     "status": "success",
-                    "message": f"User {user_identifier} logged out successfully from Dify",
+                    "message": f"User {user_identifier} logged out successfully from Dify ({session_status})",
+                    "user": user_identifier,
+                    "account_id": account_id,
+                    "had_session": bool(tokens)
+                }
+            else:
+                session_status = "with session" if tokens else "without session"
+                logging.error(f"❌ Failed to logout user {user_identifier} from Dify ({session_status})")
+                return {
+                    "status": "error",
+                    "message": f"Failed to logout from Dify ({session_status})",
                     "user": user_identifier,
                     "account_id": account_id
                 }
-            else:
-                logging.error(f"❌ Failed to logout user {user_identifier} from Dify")
-                return {
-                    "status": "error",
-                    "message": "Failed to logout from Dify",
-                    "user": user_identifier
-                }
         else:
-            logging.error(f"No account_id found in tokens for user {user_identifier}")
+            logging.error(f"❌ No account_id found for user {user_identifier}")
             return {
                 "status": "error",
-                "message": "Invalid token data",
+                "message": "User account not found",
                 "user": user_identifier
             }
             
@@ -562,4 +585,61 @@ def debug_redis_tokens():
         
     except Exception as e:
         logging.exception(f"Error in Redis debug endpoint: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.post("/webhook/debug/simulate-login", summary="Simulate login token creation")
+async def simulate_login_tokens(request: Request):
+    """
+    Debug endpoint to simulate token creation for testing.
+    
+    Expected payload:
+    {
+        "email": "test@example.com",
+        "account_id": "some-account-id"  // optional, will look up if not provided
+    }
+    """
+    try:
+        data = await request.json()
+        email = data.get('email')
+        account_id = data.get('account_id')
+        
+        if not email:
+            raise HTTPException(status_code=400, detail="Email is required")
+        
+        # Look up account_id if not provided
+        if not account_id:
+            account_id = get_account_id_by_email(email)
+            if not account_id:
+                raise HTTPException(status_code=404, detail=f"No account found for email: {email}")
+        
+        # Import token generation functions
+        from .services import generate_dify_refresh_token, generate_dify_access_token
+        
+        logging.info(f"🧪 Simulating token creation for account {account_id}")
+        
+        # Generate tokens (same as during login)
+        access_token = generate_dify_access_token(account_id, expire_minutes=60)
+        refresh_token = generate_dify_refresh_token(account_id)
+        
+        # Verify tokens were stored
+        stored_refresh = redis_client.get(f"account_refresh_token:{account_id}")
+        reverse_mapping = redis_client.get(f"refresh_token:{refresh_token}")
+        
+        return {
+            "status": "success",
+            "account_id": account_id,
+            "email": email,
+            "access_token_preview": access_token[:30] + "...",
+            "refresh_token_preview": refresh_token[:20] + "...",
+            "redis_storage": {
+                "account_key_stored": stored_refresh is not None,
+                "reverse_mapping_stored": reverse_mapping is not None,
+                "stored_token_matches": stored_refresh == refresh_token if stored_refresh else False,
+                "reverse_mapping_matches": reverse_mapping == account_id if reverse_mapping else False
+            }
+        }
+        
+    except Exception as e:
+        logging.exception(f"Error in simulate login: {e}")
         raise HTTPException(status_code=500, detail=str(e))
