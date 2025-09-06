@@ -28,10 +28,11 @@ def extract_user_id(payload: dict) -> Tuple[Optional[str], Optional[str]]:
     """
     Extract user ID and name from Casdoor webhook payload.
     
-    Based on Casdoor's actual webhook format:
-    1. payload["extendedUser"]["id"] and ["name"] - Main user info
-    2. payload["user"] - Username string (fallback)
-    3. payload["extendedUser"]["email"] - Email as identifier (fallback)
+    Priority order:
+    1. payload["user"] - Primary user identifier (username)
+    2. payload["extendedUser"]["name"] - From extended user fields
+    3. payload["extendedUser"]["email"] - Email as fallback
+    4. payload["object"] parsed for user info - Last resort
     
     :param payload: Webhook payload from Casdoor
     :return: Tuple of (user_id, user_name)
@@ -41,52 +42,89 @@ def extract_user_id(payload: dict) -> Tuple[Optional[str], Optional[str]]:
     user_email = None
     
     # Enhanced logging for debugging
-    logging.info(f"[ExtractUser] Processing payload fields:")
-    logging.info(f"[ExtractUser] - extendedUser: {payload.get('extendedUser')}")
-    logging.info(f"[ExtractUser] - user: '{payload.get('user')}'")
-    logging.info(f"[ExtractUser] - owner: '{payload.get('owner')}'")
-    logging.info(f"[ExtractUser] - clientIp: '{payload.get('clientIp')}'")
+    logging.info(f"[ExtractUser] === USER EXTRACTION DEBUG ===")
+    logging.info(f"[ExtractUser] Payload keys: {list(payload.keys())}")
     
-    # 1. Check extendedUser first (primary source for Casdoor webhooks)
-    extended_user = payload.get("extendedUser")
-    if extended_user and isinstance(extended_user, dict):
-        user_id = extended_user.get("id")  # UUID format like "9eb20f79-3bb5-4e74-99ac-39e3b9a171e8"
-        user_name = extended_user.get("name")  # Username like "admin"
-        user_email = extended_user.get("email")  # Email like "admin@example.com"
-        logging.info(f"[ExtractUser] From extendedUser - ID: {user_id}, Name: {user_name}, Email: {user_email}")
-    else:
-        logging.warning(f"[ExtractUser] extendedUser is None or not a dict: {extended_user}")
+    # Priority 1: Check 'user' field first (most reliable for Casdoor)
+    user_field = payload.get('user')
+    logging.info(f"[ExtractUser] Step 1 - user field: '{user_field}' (type: {type(user_field)})")
     
-    # 2. Check user field (fallback - this is usually just the username string)
-    user_field = payload.get("user")
     if user_field and isinstance(user_field, str) and user_field.strip():
-        if not user_name:
-            user_name = user_field.strip()
-        # If we don't have user_id yet, use the username as identifier
-        if not user_id:
-            user_id = user_field.strip()
-        logging.info(f"[ExtractUser] From user field - using: {user_field}")
+        user_id = user_field.strip()
+        user_name = user_field.strip()
+        logging.info(f"[ExtractUser] ✅ SUCCESS via 'user' field: '{user_id}'")
+        return user_id, user_name
     else:
-        logging.warning(f"[ExtractUser] user field is empty or invalid: '{user_field}'")
+        logging.warning(f"[ExtractUser] 'user' field is empty, None, or invalid: '{user_field}'")
     
-    # 3. Check owner field as additional fallback
-    owner_field = payload.get("owner")
-    if owner_field and isinstance(owner_field, str) and owner_field.strip():
-        if not user_name and owner_field != "built-in":
-            user_name = owner_field.strip()
-            logging.info(f"[ExtractUser] Using owner as fallback: {owner_field}")
-        if not user_id and owner_field != "built-in":
-            user_id = owner_field.strip()
+    # Priority 2: Check extendedUser (if available)
+    extended_user = payload.get('extendedUser')
+    logging.info(f"[ExtractUser] Step 2 - extendedUser: {extended_user} (type: {type(extended_user)})")
     
-    # 4. Use email as fallback identifier if no other ID found
-    if not user_id and user_email:
-        user_id = user_email
-        logging.info(f"[ExtractUser] Using email as fallback ID: {user_email}")
+    if extended_user and isinstance(extended_user, dict):
+        # Try name first
+        ext_name = extended_user.get('name')
+        ext_email = extended_user.get('email')
+        ext_display = extended_user.get('displayName')
+        
+        logging.info(f"[ExtractUser] extendedUser.name: '{ext_name}'")
+        logging.info(f"[ExtractUser] extendedUser.email: '{ext_email}'")
+        logging.info(f"[ExtractUser] extendedUser.displayName: '{ext_display}'")
+        
+        if ext_name and isinstance(ext_name, str) and ext_name.strip():
+            user_id = ext_name.strip()
+            user_name = ext_name.strip()
+            user_email = ext_email
+            logging.info(f"[ExtractUser] ✅ SUCCESS via extendedUser.name: '{user_id}'")
+            return user_id, user_name
+            
+        elif ext_email and isinstance(ext_email, str) and ext_email.strip():
+            user_id = ext_email.strip()
+            user_name = ext_email.strip()
+            user_email = ext_email.strip()
+            logging.info(f"[ExtractUser] ✅ SUCCESS via extendedUser.email: '{user_id}'")
+            return user_id, user_name
+    else:
+        logging.warning(f"[ExtractUser] extendedUser is None, not a dict, or empty: {extended_user}")
     
-    # Final extraction result
-    logging.info(f"[ExtractUser] FINAL RESULT - ID: '{user_id}', Name: '{user_name}'")
+    # Priority 3: Try to parse 'object' field as JSON (last resort)
+    obj_field = payload.get('object')
+    logging.info(f"[ExtractUser] Step 3 - object field: {type(obj_field)} (checking for JSON...)")
     
-    return user_id, user_name
+    if obj_field and isinstance(obj_field, str):
+        try:
+            obj_data = json.loads(obj_field)
+            logging.info(f"[ExtractUser] Parsed object data: {obj_data}")
+            
+            # Look for user info in parsed object
+            obj_name = obj_data.get('name')
+            obj_email = obj_data.get('email')
+            obj_owner = obj_data.get('owner')
+            
+            if obj_name and isinstance(obj_name, str) and obj_name.strip():
+                user_id = obj_name.strip()
+                user_name = obj_name.strip()
+                logging.info(f"[ExtractUser] ✅ SUCCESS via object.name: '{user_id}'")
+                return user_id, user_name
+                
+            elif obj_email and isinstance(obj_email, str) and obj_email.strip():
+                user_id = obj_email.strip()
+                user_name = obj_email.strip()
+                logging.info(f"[ExtractUser] ✅ SUCCESS via object.email: '{user_id}'")
+                return user_id, user_name
+                
+        except (json.JSONDecodeError, AttributeError) as e:
+            logging.warning(f"[ExtractUser] Could not parse object field as JSON: {e}")
+    
+    # If we get here, no valid user identifier was found
+    logging.error(f"[ExtractUser] ❌ FAILED: No valid user identifier found in any field")
+    logging.error(f"[ExtractUser] Available data summary:")
+    logging.error(f"[ExtractUser] - user: '{payload.get('user')}'")
+    logging.error(f"[ExtractUser] - extendedUser: {payload.get('extendedUser')}")
+    logging.error(f"[ExtractUser] - object: {payload.get('object')}")
+    
+    return None, None
+
 
 def verify_api_key(api_key: Optional[str]) -> bool:
     """
