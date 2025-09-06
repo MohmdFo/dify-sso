@@ -13,6 +13,7 @@ from typing import Optional, Tuple
 
 from dotenv import load_dotenv
 from fastapi import APIRouter, HTTPException, Request, Header
+from fastapi.responses import Response
 
 from .services import clear_user_tokens
 
@@ -358,3 +359,120 @@ async def force_logout_user(request: Request):
     else:
         logging.error(f"[ForceLogout] Failed to force logout user {user_id}")
         raise HTTPException(status_code=500, detail="Failed to force logout user")
+
+
+@router.get("/logout-check.js", summary="JavaScript client for logout checking")
+async def logout_check_js():
+    """
+    Provide JavaScript code that can be included in the frontend to
+    automatically check logout status and clear local storage.
+    
+    Include this script in your Dify frontend:
+    <script src="/v1/auth/logout-check.js"></script>
+    
+    :return: JavaScript code for automatic logout checking
+    """
+    js_code = """
+// Automatic Casdoor logout checker for Dify
+(function() {
+    // Configuration
+    const CHECK_INTERVAL = 30000; // Check every 30 seconds
+    const API_BASE = '/v1/auth';
+    
+    // Get user ID from local storage or JWT token
+    function getCurrentUserId() {
+        // Try to get from localStorage first
+        const storedUser = localStorage.getItem('dify_current_user');
+        if (storedUser) {
+            try {
+                const userData = JSON.parse(storedUser);
+                return userData.id || userData.name || userData.username;
+            } catch (e) {
+                console.warn('[DifyLogoutChecker] Could not parse stored user data:', e);
+            }
+        }
+        
+        // Try to extract from console_token cookie
+        const token = document.cookie
+            .split('; ')
+            .find(row => row.startsWith('console_token='));
+        
+        if (token) {
+            try {
+                // This is a simplified JWT decode - in production you might want a proper library
+                const payload = token.split('=')[1].split('.')[1];
+                const decoded = JSON.parse(atob(payload));
+                return decoded.user_id || decoded.sub || decoded.username;
+            } catch (e) {
+                console.warn('[DifyLogoutChecker] Could not decode token:', e);
+            }
+        }
+        
+        return null;
+    }
+    
+    // Check if user was logged out via Casdoor
+    async function checkLogoutStatus() {
+        const userId = getCurrentUserId();
+        if (!userId) {
+            return; // No user to check
+        }
+        
+        try {
+            const response = await fetch(`${API_BASE}/logout-status/${encodeURIComponent(userId)}`);
+            const data = await response.json();
+            
+            if (data.is_logged_out_via_casdoor) {
+                console.log('[DifyLogoutChecker] User was logged out via Casdoor - clearing local storage');
+                
+                // Clear all relevant local storage and cookies
+                localStorage.clear();
+                sessionStorage.clear();
+                
+                // Clear cookies
+                document.cookie.split(";").forEach(function(c) {
+                    document.cookie = c.replace(/^ +/, "").replace(/=.*/, "=;expires=" + new Date().toUTCString() + ";path=/");
+                });
+                
+                // Show logout message
+                alert('You have been logged out from another location. Please log in again.');
+                
+                // Redirect to login
+                window.location.href = '/v1/auth/login';
+                
+                return true; // User was logged out
+            }
+        } catch (error) {
+            console.warn('[DifyLogoutChecker] Failed to check logout status:', error);
+        }
+        
+        return false; // User still logged in
+    }
+    
+    // Start checking periodically
+    function startLogoutChecker() {
+        // Check immediately
+        checkLogoutStatus();
+        
+        // Then check periodically  
+        setInterval(checkLogoutStatus, CHECK_INTERVAL);
+        
+        console.log('[DifyLogoutChecker] Started automatic logout checking');
+    }
+    
+    // Start when DOM is ready
+    if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', startLogoutChecker);
+    } else {
+        startLogoutChecker();
+    }
+    
+    // Export for manual use
+    window.DifyLogoutChecker = {
+        check: checkLogoutStatus,
+        getCurrentUserId: getCurrentUserId
+    };
+})();
+"""
+    
+    return Response(content=js_code, media_type="application/javascript")

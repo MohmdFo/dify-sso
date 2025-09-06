@@ -176,9 +176,11 @@ def generate_dify_refresh_token(account_id: str) -> str:
 def clear_user_tokens(user_id: str) -> bool:
     """
     Clear user tokens from Redis when they're logged out from Casdoor.
-
-    This function removes both the refresh token mapping and the account-to-token mapping
-    from Redis, effectively invalidating the user's session.
+    
+    This function:
+    1. Removes refresh token mappings from Redis
+    2. Adds user to a blacklist to invalidate any remaining local storage tokens
+    3. Sets an expiration time for the blacklist entry
 
     :param user_id: Unique identifier of the user's account.
     :return: True if tokens were cleared successfully, False otherwise.
@@ -187,21 +189,62 @@ def clear_user_tokens(user_id: str) -> bool:
         # Get the current refresh token for this user
         current_token = redis_client.get(f"account_refresh_token:{user_id}")
         
+        tokens_cleared = False
+        
         if current_token:
             # Delete both mappings
             redis_client.delete(f"refresh_token:{current_token}")
             redis_client.delete(f"account_refresh_token:{user_id}")
-            logging.info(f"Successfully cleared tokens for user {user_id}")
-            return True
+            tokens_cleared = True
+            logging.info(f"Successfully cleared Redis tokens for user {user_id}")
         else:
-            logging.warning(f"No active session found for user {user_id}")
-            return True  # Consider it successful if no session exists
+            logging.warning(f"No active Redis session found for user {user_id}")
+        
+        # Add user to blacklist to invalidate any local storage tokens
+        # Blacklist expires in 24 hours (longer than typical token lifetime)
+        redis_client.setex(f"blacklisted_user:{user_id}", 24 * 3600, "logged_out_via_casdoor")
+        logging.info(f"Added user {user_id} to logout blacklist for 24 hours")
+        
+        # Also blacklist any existing access tokens for this user
+        # This prevents local storage tokens from being valid
+        try:
+            # Look for any existing access tokens for this user
+            access_token_pattern = f"access_token:{user_id}:*"
+            existing_tokens = redis_client.keys(access_token_pattern)
+            for token_key in existing_tokens:
+                redis_client.delete(token_key)
+                logging.info(f"Cleared access token: {token_key}")
+        except Exception as e:
+            logging.warning(f"Could not clear access tokens for {user_id}: {e}")
+        
+        return True
             
     except redis.exceptions.ReadOnlyError as e:
         logging.error(f"Redis read-only error during token clearing: {e}")
         return False
     except Exception as e:
         logging.error(f"Error clearing tokens for user {user_id}: {e}")
+        return False
+
+
+def is_user_blacklisted(user_id: str) -> bool:
+    """
+    Check if a user has been blacklisted due to logout from Casdoor.
+    
+    This function checks if the user was logged out via Casdoor webhook
+    and should be considered logged out even if they have local storage tokens.
+    
+    :param user_id: Unique identifier of the user's account.
+    :return: True if user is blacklisted (logged out), False otherwise.
+    """
+    try:
+        blacklist_entry = redis_client.get(f"blacklisted_user:{user_id}")
+        is_blacklisted = blacklist_entry is not None
+        if is_blacklisted:
+            logging.info(f"User {user_id} is blacklisted: {blacklist_entry}")
+        return is_blacklisted
+    except Exception as e:
+        logging.error(f"Error checking blacklist for user {user_id}: {e}")
         return False
 
 
