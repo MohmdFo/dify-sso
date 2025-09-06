@@ -27,45 +27,40 @@ def extract_user_id(payload: dict) -> Tuple[Optional[str], Optional[str]]:
     """
     Extract user ID and name from Casdoor webhook payload.
     
-    Priority:
-    1. payload["extendedUser"]["id"] then ["name"]
-    2. if user is dict: user["id"] then user["name"]  
-    3. if user is string: treat as user_name
-    4. optionally check payload["object"] JSON string
+    Based on Casdoor's actual webhook format:
+    1. payload["extendedUser"]["id"] and ["name"] - Main user info
+    2. payload["user"] - Username string (fallback)
+    3. payload["extendedUser"]["email"] - Email as identifier (fallback)
     
     :param payload: Webhook payload from Casdoor
     :return: Tuple of (user_id, user_name)
     """
     user_id = None
     user_name = None
+    user_email = None
     
-    # 1. Check extendedUser first (highest priority)
+    # 1. Check extendedUser first (primary source for Casdoor webhooks)
     extended_user = payload.get("extendedUser", {})
     if isinstance(extended_user, dict):
-        user_id = extended_user.get("id") or extended_user.get("name")
-        user_name = extended_user.get("name")
+        user_id = extended_user.get("id")  # UUID format like "9eb20f79-3bb5-4e74-99ac-39e3b9a171e8"
+        user_name = extended_user.get("name")  # Username like "admin"
+        user_email = extended_user.get("email")  # Email like "admin@example.com"
     
-    # 2. Check user field if no ID found yet
-    if not user_id:
+    # 2. Check user field (fallback - this is usually just the username string)
+    if not user_name:
         user = payload.get("user")
-        if isinstance(user, dict):
-            user_id = user.get("id") or user.get("name")
-            user_name = user.get("name")
-        elif isinstance(user, str):
+        if isinstance(user, str):
             user_name = user
+            # If we don't have user_id yet, use the username as identifier
             if not user_id:
                 user_id = user
     
-    # 3. Optionally check object field (JSON string)
-    if not user_id:
-        try:
-            object_str = payload.get("object", "")
-            if object_str:
-                object_data = json.loads(object_str)
-                user_id = object_data.get("owner") or object_data.get("name") or object_data.get("id")
-        except (json.JSONDecodeError, TypeError):
-            # Ignore if object parsing fails
-            pass
+    # 3. Use email as fallback identifier if no other ID found
+    if not user_id and user_email:
+        user_id = user_email
+    
+    # Log extraction for debugging
+    logging.info(f"[ExtractUser] Extracted - ID: {user_id}, Name: {user_name}, Email: {user_email}")
     
     return user_id, user_name
 
@@ -82,10 +77,7 @@ def verify_api_key(api_key: Optional[str]) -> bool:
     return api_key == WEBHOOK_API_KEY
 
 @router.post("/webhook/logout", summary="Casdoor logout webhook")
-async def casdoor_logout_webhook(
-    request: Request,
-    x_api_key: Optional[str] = Header(None, alias="X-API-Key")
-):
+async def casdoor_logout_webhook(request: Request):
     """
     Handle logout webhook notifications from Casdoor.
     
@@ -94,24 +86,20 @@ async def casdoor_logout_webhook(
     
     Configure this endpoint in Casdoor as a logout webhook:
     URL: https://your-sso-gateway.com/v1/auth/webhook/logout
-    
-    Security: X-API-Key header for API key authentication (required)
+    Method: POST
+    Content-Type: application/json
+    Events: logout
     
     :param request: FastAPI request object
-    :param x_api_key: Required API key for authentication
     :return: Status response
     """
     start_time = time.time()
-    
-    # Verify API key (required)
-    # if not verify_api_key(x_api_key):
-    #     logging.warning("[LogoutWebhook] Invalid or missing API key")
-    #     raise HTTPException(status_code=401, detail="Invalid or missing API key")
     
     # Get and parse JSON payload
     try:
         body = await request.body()
         payload = json.loads(body.decode())
+        logging.info(f"[LogoutWebhook] Received payload: {json.dumps(payload, indent=2)}")
     except json.JSONDecodeError as e:
         logging.error(f"[LogoutWebhook] Invalid JSON payload: {e}")
         raise HTTPException(status_code=400, detail="Invalid JSON payload")
@@ -119,22 +107,28 @@ async def casdoor_logout_webhook(
         logging.error(f"[LogoutWebhook] Failed to read request body: {e}")
         raise HTTPException(status_code=400, detail="Failed to read request body")
     
+    # Check if this is a logout action
     action = payload.get("action", "").lower()
     logging.info(f"[LogoutWebhook] Received webhook: action={action}")
     
-    # Only process logout actions
+    # For Casdoor, the action should be "logout" for logout events
     if action != "logout":
         logging.info(f"[LogoutWebhook] Ignoring non-logout action: {action}")
-        return {"status": "ignored", "reason": "not logout"}
+        return {
+            "status": "ignored", 
+            "reason": f"Action '{action}' is not logout",
+            "timestamp": int(time.time())
+        }
     
     # Extract user identifier
     user_id, user_name = extract_user_id(payload)
     if not user_id and not user_name:
         logging.error("[LogoutWebhook] No user identifier found in webhook payload")
+        logging.error(f"[LogoutWebhook] Full payload for debugging: {payload}")
         raise HTTPException(status_code=400, detail="No user identifier found in webhook payload")
     
-    # Clear user tokens (use user_id if available, otherwise user_name)
-    identifier = user_id or user_name
+    # Clear user tokens (prefer user_name for consistency with login process)
+    identifier = user_name or user_id
     success = clear_user_tokens(identifier)
     
     if success:
@@ -221,10 +215,21 @@ async def webhook_status():
             "casdoor_webhook_url": "https://your-domain.com/v1/auth/webhook/logout",
             "method": "POST",
             "content_type": "application/json",
-            "required_headers": ["X-API-Key"],
+            "events": ["logout"],
+            "security": "None - No authentication required",
             "description": "Configure this URL in Casdoor as a logout webhook"
         },
-        "api_key_configured": bool(WEBHOOK_API_KEY),
+        "casdoor_setup_instructions": {
+            "step1": "Go to Casdoor Admin Panel",
+            "step2": "Navigate to Applications → Your Application",
+            "step3": "Go to Webhooks section",
+            "step4": "Create new webhook with URL: https://your-domain.com/v1/auth/webhook/logout",
+            "step5": "Set Method: POST",
+            "step6": "Set Content-Type: application/json",
+            "step7": "Select Events: logout",
+            "step8": "Leave headers empty (no authentication required)",
+            "step9": "Save and activate the webhook"
+        },
         "timestamp": int(time.time())
     }
 
