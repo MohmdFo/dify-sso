@@ -12,8 +12,8 @@ from .services import (
     get_oauth_token,
     parse_jwt_token,
     process_dify_login,
-    is_user_blacklisted,
 )
+from .webhooks import router as webhook_router
 
 # Load environment variables from .env file
 load_dotenv()
@@ -200,75 +200,5 @@ def auth_status_protected(request: Request):
     return response_data
 
 
-@router.get("/logout-status/{user_id}", summary="Check if user was logged out via Casdoor webhook")
-def check_logout_status(user_id: str, request: Request):
-    """
-    Check if a user has been logged out via Casdoor webhook.
-    
-    This endpoint allows the frontend to check if a user should be
-    considered logged out even if they have tokens in local storage.
-    
-    The frontend should call this periodically or before making
-    authenticated requests to ensure the user hasn't been logged
-    out from Casdoor.
-    
-    :param user_id: The user identifier to check
-    :param request: The FastAPI Request object
-    :return: JSON response with logout status
-    """
-    is_blacklisted = is_user_blacklisted(user_id)
-    
-    response_data = {
-        "user_id": user_id,
-        "is_logged_out_via_casdoor": is_blacklisted,
-        "should_clear_local_storage": is_blacklisted,
-        "timestamp": time.time(),
-    }
-    
-    if is_blacklisted:
-        response_data["message"] = f"User {user_id} was logged out via Casdoor - local storage should be cleared"
-        response_data["action_required"] = "clear_local_storage_and_redirect_to_login"
-    else:
-        response_data["message"] = f"User {user_id} session is valid"
-        response_data["action_required"] = "none"
-    
-    logging.info(f"Logout status check for {user_id}: {response_data}")
-    return response_data
-
-
-@router.post("/check-session", summary="Check session validity (with token)")  
-def check_session_validity(request: Request):
-    """
-    Check if the current session is still valid.
-    
-    This endpoint checks both:
-    1. If the user has been logged out via Casdoor webhook
-    2. Token validity from headers/cookies
-    
-    The frontend should call this before making authenticated requests.
-    
-    :param request: The FastAPI Request object
-    :return: JSON response with session validity
-    """
-    # Extract user info from token (you'll need to decode the JWT)
-    cookie_token = request.cookies.get("console_token")
-    auth_header = request.headers.get("Authorization")
-    
-    if not cookie_token and not auth_header:
-        return {
-            "valid": False,
-            "reason": "no_token_provided",
-            "message": "No authentication token found",
-            "timestamp": time.time()
-        }
-    
-    # For now, return a basic response - you can enhance this with JWT decoding
-    response_data = {
-        "valid": True,  # You'll need to add JWT validation here
-        "has_token": True,
-        "message": "Session appears valid - but check logout status separately",
-        "timestamp": time.time(),
-        "note": "Use /logout-status/{user_id} to check if user was logged out via Casdoor"
-    }
-    
-    return response_data
+# Include webhook routes
+router.include_router(webhook_router, tags=["Webhooks"])

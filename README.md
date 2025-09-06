@@ -1,6 +1,13 @@
 # Dify SSO Gateway
 
-Dify SSO Gateway is a FastAPI-based Single Sign-On (SSO) service that integrates with [Casdoor](https://casdoor.org/) to provide OAuth-based authentication and token management in a Dify-like format. The gateway handles user login, signup, and callback flows while dynamically constructing callback URLs and generating both access and refresh tokens. It also includes health-check endpoints, API versioning, and logging to ensure a scalable and maintainable authentication solution.
+Dify SSO Gateway is a FastAPI-based Single Sign-On (SSO) service that integrates with [Cas- **OAuth with Casdoor:** Easily integrate SSO using Casdoor's OAuth endpoints.
+- **JWT Token Generation:** Creates secure access and refresh tokens mimicking the Dify implementation.
+- **Webhook Support:** Handles Casdoor webhooks to synchronize logout events with Dify.
+- **Dynamic Callback URLs:** Automatically builds callback URLs dynamically from the request context.
+- **Versioned APIs:** Uses `fastapi_versioning` to neatly structure endpoints by version.
+- **Pagination Support:** Integrated pagination support using `fastapi_pagination`.
+- **Structured JSON Logging:** Logs output in a JSON format suitable for Syslog/centralized logging infrastructures.
+- **CLI Management:** Provides commands to run the development server, production server, and perform migrations.ttps://casdoor.org/) to provide OAuth-based authentication and token management in a Dify-like format. The gateway handles user login, signup, and callback flows while dynamically constructing callback URLs and generating both access and refresh tokens. It also includes health-check endpoints, API versioning, and logging to ensure a scalable and maintainable authentication solution.
 
 ---
 
@@ -279,6 +286,15 @@ The following commands are available via the CLI entry point (`manage.py`):
 - **GET /auth/callback**  
   Handles the OAuth callback from Casdoor, exchanges the code for tokens, processes user login, and redirects with token parameters.
 
+- **POST /auth/webhook**  
+  Handles webhook events from Casdoor (e.g., logout events) and synchronizes them with Dify.
+
+- **GET /auth/webhook/test**  
+  Test endpoint to verify webhook functionality and system health.
+
+- **POST /auth/webhook/test-logout**  
+  Manual test endpoint to trigger logout flow for testing purposes.
+
 ### Core Endpoints (`/v1/`)
 
 - **GET /** (Health Check)  
@@ -299,6 +315,9 @@ The following commands are available via the CLI entry point (`manage.py`):
 
 - **Security:**  
   Ensure that environment variables (especially credentials and secret keys) are properly secured and not exposed in production.
+
+- **Webhook Configuration:**  
+  For detailed instructions on configuring Casdoor webhooks to synchronize logout events with Dify, see [WEBHOOK_CONFIG.md](WEBHOOK_CONFIG.md).
 
 ---
 
