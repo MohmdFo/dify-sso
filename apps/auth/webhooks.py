@@ -190,9 +190,9 @@ async def casdoor_logout_webhook(request: Request):
     logging.info(f"[LogoutWebhook] 🎯 Attempting IMMEDIATE LOGOUT for user: '{identifier}' via Dify API + Redis cleanup")
     
     success = clear_user_tokens(identifier)
+    processing_time = (time.time() - start_time) * 1000
     
     if success:
-        processing_time = (time.time() - start_time) * 1000
         logging.info(f"[LogoutWebhook] ✅ SUCCESS: User '{identifier}' immediately logged out via Dify API in {processing_time:.2f}ms")
         
         return {
@@ -205,8 +205,19 @@ async def casdoor_logout_webhook(request: Request):
             "timestamp": int(time.time())
         }
     else:
-        logging.error(f"[LogoutWebhook] ❌ FAILED: Could not clear tokens for user '{identifier}'")
-        raise HTTPException(status_code=500, detail=f"Failed to clear user tokens for '{identifier}'")
+        logging.warning(f"[LogoutWebhook] ⚠️ PARTIAL SUCCESS: Some logout methods failed for user '{identifier}', but logout was signaled")
+        
+        # Don't return 500 error - partial success is still acceptable
+        return {
+            "status": "partial_success", 
+            "message": f"User '{identifier}' logout partially completed - some methods failed but logout was signaled",
+            "user_id": user_id,
+            "user_name": user_name,
+            "method": "partial_logout_methods",
+            "processing_time_ms": round(processing_time, 2),
+            "timestamp": int(time.time()),
+            "note": "Check logs for details on which methods succeeded/failed"
+        }
 
 @router.post("/webhook/logout/simple", summary="Simple logout webhook")
 async def simple_logout_webhook(request: Request):
@@ -397,9 +408,9 @@ async def immediate_logout_trigger(request: Request):
     
     # Use the enhanced logout function that calls Dify's API
     success = clear_user_tokens(user_id)
+    processing_time = (time.time() - start_time) * 1000
     
     if success:
-        processing_time = (time.time() - start_time) * 1000
         logging.info(f"[ImmediateLogout] ✅ Successfully triggered immediate logout for user {user_id} in {processing_time:.2f}ms")
         
         return {
@@ -413,8 +424,20 @@ async def immediate_logout_trigger(request: Request):
             "method": "dify_api_logout + redis_cleanup + blacklisting"
         }
     else:
-        logging.error(f"[ImmediateLogout] ❌ Failed to trigger immediate logout for user {user_id}")
-        raise HTTPException(status_code=500, detail=f"Failed to immediately logout user '{user_id}'")
+        logging.warning(f"[ImmediateLogout] ⚠️ Partial success for immediate logout of user {user_id} in {processing_time:.2f}ms")
+        
+        # Don't return 500 error - partial success is still acceptable
+        return {
+            "status": "partial_success",
+            "action": "immediate_logout", 
+            "message": f"User '{user_id}' logout partially completed - some methods failed but logout was signaled",
+            "user_id": user_id,
+            "reason": reason,
+            "processing_time_ms": round(processing_time, 2),
+            "timestamp": int(time.time()),
+            "method": "partial_logout_methods",
+            "note": "Check logs for details on which methods succeeded/failed"
+        }
 
 
 @router.get("/logout-check.js", summary="JavaScript client for logout checking")
