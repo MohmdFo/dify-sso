@@ -25,6 +25,8 @@ def test_webhook_health():
             print(f"✅ Webhook health check passed")
             print(f"   Status: {result.get('status')}")
             print(f"   Dify Domain: {result.get('dify_domain')}")
+            print(f"   Dify Logout URL: {result.get('dify_logout_url')}")
+            print(f"   Domain Valid: {result.get('domain_valid')}")
             print(f"   Redis Connected: {result.get('redis_connected')}")
             return True
         else:

@@ -21,6 +21,9 @@ from sqlalchemy.orm import sessionmaker
 # Load environment variables
 DIFY_DOMAIN = os.getenv("DIFY_DOMAIN", "dify.ai-lab.ir")
 
+# Log the DIFY_DOMAIN for debugging
+logging.info(f"DIFY_DOMAIN loaded: '{DIFY_DOMAIN}'")
+
 router = APIRouter()
 
 
@@ -125,7 +128,12 @@ def call_dify_logout(access_token: str) -> bool:
     :param access_token: The Dify access token
     :return: True if logout was successful, False otherwise
     """
-    dify_logout_url = f"https://{DIFY_DOMAIN}/console/api/logout"
+    # Properly construct the Dify logout URL
+    if DIFY_DOMAIN.startswith(("http://", "https://")):
+        dify_logout_url = f"{DIFY_DOMAIN}/console/api/logout"
+    else:
+        # Default to https if no protocol specified
+        dify_logout_url = f"https://{DIFY_DOMAIN}/console/api/logout"
     
     headers = {
         "Authorization": f"Bearer {access_token}",
@@ -135,7 +143,10 @@ def call_dify_logout(access_token: str) -> bool:
     }
     
     try:
-        logging.info(f"Calling Dify logout endpoint: {dify_logout_url}")
+        logging.info(f"DIFY_DOMAIN: '{DIFY_DOMAIN}'")
+        logging.info(f"Constructed logout URL: '{dify_logout_url}'")
+        logging.info(f"Calling Dify logout endpoint with token: {access_token[:20]}...")
+        
         response = requests.get(dify_logout_url, headers=headers, timeout=30)
         
         if response.status_code == 200:
@@ -315,10 +326,14 @@ def test_webhook():
     
     This endpoint can be used to test if the webhook system is working correctly.
     """
+    is_domain_valid, constructed_url = validate_dify_domain()
+    
     return {
         "status": "healthy",
         "message": "Webhook endpoint is working",
         "dify_domain": DIFY_DOMAIN,
+        "dify_logout_url": constructed_url,
+        "domain_valid": is_domain_valid,
         "redis_connected": test_redis_connection()
     }
 
@@ -330,6 +345,32 @@ def test_redis_connection() -> bool:
         return True
     except Exception:
         return False
+
+
+def validate_dify_domain() -> tuple[bool, str]:
+    """
+    Validate DIFY_DOMAIN configuration and return constructed URL.
+    
+    Returns:
+        tuple: (is_valid, constructed_url)
+    """
+    try:
+        if DIFY_DOMAIN.startswith(("http://", "https://")):
+            base_url = DIFY_DOMAIN
+        else:
+            base_url = f"https://{DIFY_DOMAIN}"
+        
+        logout_url = f"{base_url}/console/api/logout"
+        
+        # Basic URL validation
+        from urllib.parse import urlparse
+        parsed = urlparse(logout_url)
+        is_valid = all([parsed.scheme, parsed.netloc, parsed.path])
+        
+        return is_valid, logout_url
+    except Exception as e:
+        logging.error(f"Error validating DIFY_DOMAIN: {e}")
+        return False, str(e)
 
 
 @router.post("/webhook/test-logout", summary="Test logout functionality")
