@@ -279,14 +279,24 @@ def clear_user_tokens(user_id: str) -> bool:
                         
                         logging.info(f"[LogoutService] Attempting logout: GET {logout_url}")
                         
-                        # Call exactly like the manual logout you showed
+                        # Call exactly like the browser does - mimic browser headers to avoid 500 errors
                         response = requests.get(
                             logout_url,
                             headers={
                                 "Authorization": f"Bearer {bearer_token}",
                                 "Content-Type": "application/json",
                                 "Accept": "*/*",
-                                "User-Agent": "Dify-SSO-Gateway/1.0",
+                                "Accept-Encoding": "gzip, deflate, br, zstd",
+                                "Accept-Language": "en-US,en;q=0.9",
+                                "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36",
+                                "Referer": f"{domain}/apps",
+                                "Sec-Ch-Ua": '"Chromium";v="140", "Not=A?Brand";v="24", "Google Chrome";v="140"',
+                                "Sec-Ch-Ua-Mobile": "?0",
+                                "Sec-Ch-Ua-Platform": '"Linux"',
+                                "Sec-Fetch-Dest": "empty",
+                                "Sec-Fetch-Mode": "cors",
+                                "Sec-Fetch-Site": "same-origin",
+                                "Priority": "u=1, i",
                             },
                             timeout=10,  # Increase timeout for debugging
                             allow_redirects=True
@@ -316,8 +326,10 @@ def clear_user_tokens(user_id: str) -> bool:
                                 alt_response = requests.get(
                                     logout_url,
                                     headers={
-                                        "Cookie": f"access_token={bearer_token}",  # Try cookie-based auth
-                                        "User-Agent": "Dify-SSO-Gateway/1.0",
+                                        "Cookie": f"access_token={bearer_token}; locale=en-US",
+                                        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36",
+                                        "Accept": "*/*",
+                                        "Referer": f"{domain}/apps",
                                     },
                                     timeout=10
                                 )
