@@ -139,36 +139,20 @@ def generate_dify_access_token(
     now = datetime.datetime.utcnow()
     exp_dt = now + datetime.timedelta(minutes=expire_minutes)
     
+    # Create a MINIMAL payload that exactly matches what Dify expects
+    # Based on the 500 error, we need to match Dify's exact token format
     payload = {
-        # Core Dify claims (must match Dify's expectations)
         "user_id": account_id,
         "exp": int(exp_dt.timestamp()),
-        "iss": "SELF_HOSTED",  # Dify's standard issuer
-        "sub": "Console API Passport",  # Dify's standard subject
-        "iat": int(now.timestamp()),
-        
-        # Additional claims for enhanced compatibility
-        "account_id": account_id,  # Some Dify endpoints expect this
-        "jti": str(uuid.uuid4()),  # Unique token ID
-        
-        # Console-specific claims (helps with /console/api/* endpoints)
-        "console_token": True,
-        "token_type": "access_token",
-        
-        # User information that Dify might expect
-        "email": account_id if "@" in account_id else f"{account_id}@example.com",
-        "name": account_id.split("@")[0] if "@" in account_id else account_id,
-        
-        # Additional metadata
-        "edition": edition,
-        "auth_source": "casdoor_sso",
+        "iss": "SELF_HOSTED",
+        "sub": "Console API Passport",
     }
-    
+
     # Use the same secret and algorithm as Dify expects
     token = jwt.encode(payload, SECRET_KEY, algorithm="HS256")
     if isinstance(token, bytes):
         token = token.decode("utf-8")
-    
+
     logging.info(f"[TokenGenerator] Generated Dify-compatible access token for {account_id} (expires in {expire_minutes}m)")
     return token
 
@@ -253,100 +237,212 @@ def clear_user_tokens(user_id: str) -> bool:
         # Step 1: Try to get a valid Bearer token for the user
         bearer_token = None
         try:
-            # Generate a console JWT token for this user (similar to what Dify does)
-            bearer_token = generate_dify_access_token(user_id, expire_minutes=5)
-            logging.info(f"[LogoutService] ✅ Generated bearer token for user {user_id}")
+            # First, try to find an existing session token in Redis
+            existing_token = redis_client.get(f"account_refresh_token:{user_id}")
+            if existing_token:
+                logging.info(f"[LogoutService] Found existing session token in Redis for {user_id}")
+                # Try to use the existing token as Bearer token
+                bearer_token = existing_token
+            else:
+                # Fallback: Generate a console JWT token for this user (similar to what Dify does)
+                bearer_token = generate_dify_access_token(user_id, expire_minutes=5)
+                logging.info(f"[LogoutService] ✅ Generated new bearer token for user {user_id}")
+                
+                # Debug: Log the token payload for troubleshooting 500 errors
+                try:
+                    import jwt
+                    decoded = jwt.decode(bearer_token, options={"verify_signature": False})
+                    logging.info(f"[LogoutService] 🔍 Token payload: {decoded}")
+                except Exception as decode_e:
+                    logging.warning(f"[LogoutService] Could not decode token for debugging: {decode_e}")
+                    
         except Exception as e:
-            logging.warning(f"[LogoutService] Could not generate bearer token for {user_id}: {e}")
+            logging.warning(f"[LogoutService] Could not get bearer token for {user_id}: {e}")
+            # Last resort: try without token (some endpoints might work)
+            bearer_token = None
         
         # Step 2: Call Dify's official logout endpoint with Bearer token
         if bearer_token:
             for domain in domains_to_try:
-                try:
-                    total_attempts += 1
-                    logout_url = f"{domain}/console/api/logout"
-                    
-                    logging.info(f"[LogoutService] Attempting official logout: GET {logout_url}")
-                    
-                    # Call exactly like the manual logout you showed
-                    response = requests.get(
-                        logout_url,
-                        headers={
-                            "Authorization": f"Bearer {bearer_token}",
-                            "Content-Type": "application/json",
-                            "Accept": "*/*",
-                            "User-Agent": "Dify-SSO-Gateway/1.0",
-                        },
-                        timeout=5,  # Shorter timeout for faster fallback
-                        allow_redirects=True
-                    )
-                    
-                    if response.status_code == 200:
-                        success_count += 1
-                        logging.info(f"[LogoutService] ✅ Official logout succeeded: {logout_url} -> {response.status_code}")
+                # Try multiple logout approaches since the 500 error suggests auth issues
+                logout_endpoints = [
+                    "/console/api/logout",           # Official logout endpoint
+                    "/console/api/account/logout",   # Alternative account logout
+                    "/api/logout",                   # Simple logout endpoint
+                    "/logout",                       # Basic logout
+                ]
+                
+                for endpoint_path in logout_endpoints:
+                    try:
+                        total_attempts += 1
+                        logout_url = f"{domain}{endpoint_path}"
                         
-                        try:
-                            result = response.json()
-                            if result.get("result") == "success":
-                                logging.info(f"[LogoutService] 🎯 PERFECT! User {user_id} officially logged out via Dify API")
-                                break  # Success! No need to try other domains
-                        except:
-                            pass  # Response might not be JSON
+                        logging.info(f"[LogoutService] Attempting logout: GET {logout_url}")
                         
-                    else:
-                        logging.warning(f"[LogoutService] Official logout returned {response.status_code}: {response.text}")
+                        # Call exactly like the manual logout you showed
+                        response = requests.get(
+                            logout_url,
+                            headers={
+                                "Authorization": f"Bearer {bearer_token}",
+                                "Content-Type": "application/json",
+                                "Accept": "*/*",
+                                "User-Agent": "Dify-SSO-Gateway/1.0",
+                            },
+                            timeout=10,  # Increase timeout for debugging
+                            allow_redirects=True
+                        )
                         
-                except requests.exceptions.ConnectTimeout:
-                    logging.warning(f"[LogoutService] Timeout connecting to {domain} (this is OK if external domain is not accessible)")
-                except requests.exceptions.ConnectionError as e:
-                    if "Name or service not known" in str(e) or "Failed to resolve" in str(e):
-                        logging.warning(f"[LogoutService] DNS resolution failed for {domain} (this is OK in containerized environments)")
-                    else:
-                        logging.warning(f"[LogoutService] Connection error for {domain}: {e}")
-                except Exception as e:
-                    logging.warning(f"[LogoutService] Failed to call official logout {domain}: {e}")
+                        if response.status_code == 200:
+                            success_count += 1
+                            logging.info(f"[LogoutService] ✅ Official logout succeeded: {logout_url} -> {response.status_code}")
+                            
+                            try:
+                                result = response.json()
+                                if result.get("result") == "success":
+                                    logging.info(f"[LogoutService] 🎯 PERFECT! User {user_id} officially logged out via Dify API")
+                                    return True  # Immediate success, no need for fallbacks
+                            except:
+                                logging.info(f"[LogoutService] ✅ Logout succeeded (non-JSON response)")
+                                return True  # Still success even if response isn't JSON
+                            
+                        elif response.status_code == 500:
+                            logging.warning(f"[LogoutService] Dify internal error during logout at {logout_url}: {response.text}")
+                            continue  # Try next endpoint
+                            
+                        elif response.status_code == 401:
+                            logging.warning(f"[LogoutService] Authentication failed for {logout_url} - Bearer token not recognized")
+                            # Try alternative approach: use session-based logout instead of Bearer token
+                            try:
+                                alt_response = requests.get(
+                                    logout_url,
+                                    headers={
+                                        "Cookie": f"access_token={bearer_token}",  # Try cookie-based auth
+                                        "User-Agent": "Dify-SSO-Gateway/1.0",
+                                    },
+                                    timeout=10
+                                )
+                                if alt_response.status_code == 200:
+                                    logging.info(f"[LogoutService] ✅ Alternative cookie-based logout succeeded")
+                                    success_count += 1
+                                    return True
+                            except Exception as alt_e:
+                                logging.warning(f"[LogoutService] Alternative logout attempt failed: {alt_e}")
+                            
+                        elif response.status_code == 404:
+                            logging.info(f"[LogoutService] Endpoint {logout_url} not found, trying next endpoint")
+                            continue  # Try next endpoint
+                            
+                        else:
+                            logging.warning(f"[LogoutService] Logout returned {response.status_code} for {logout_url}: {response.text}")
+                            continue  # Try next endpoint
+                            
+                    except requests.exceptions.ConnectTimeout:
+                        logging.warning(f"[LogoutService] Timeout connecting to {logout_url}")
+                        break  # Skip other endpoints for this domain
+                    except requests.exceptions.ConnectionError as e:
+                        if "Name or service not known" in str(e) or "Failed to resolve" in str(e):
+                            logging.warning(f"[LogoutService] DNS resolution failed for {domain}")
+                            break  # Skip other endpoints for this domain
+                        else:
+                            logging.warning(f"[LogoutService] Connection error for {logout_url}: {e}")
+                            continue
+                    except Exception as e:
+                        logging.warning(f"[LogoutService] Failed to call {logout_url}: {e}")
+                        continue
+        else:
+            logging.warning(f"[LogoutService] No Bearer token available, skipping API logout")
         
-        # Step 3: Backup method - Clear Redis tokens manually (fallback)
+        # Step 3: Backup method - Clear Redis tokens manually (PRIMARY FALLBACK)
         total_attempts += 1
+        redis_success = False
         try:
-            logging.info(f"[LogoutService] Attempting Redis cleanup as backup...")
+            logging.info(f"[LogoutService] Attempting Redis cleanup (primary fallback)...")
             
             # Set a short timeout for Redis operations
-            redis_client.socket_timeout = 5
-            redis_client.socket_connect_timeout = 5
+            redis_client.socket_timeout = 10
+            redis_client.socket_connect_timeout = 10
             
             # Clear refresh tokens (similar to AccountService.logout)
-            account_refresh_token_key = f"account_refresh_token:{user_id}"
-            current_refresh_token = redis_client.get(account_refresh_token_key)
+            # Try multiple Redis key patterns that Dify might use
+            redis_patterns_to_clear = [
+                f"account_refresh_token:{user_id}",          # Primary refresh token
+                f"refresh_token:{user_id}",                  # Alternative pattern
+                f"user_session:{user_id}",                   # Session key
+                f"access_token:{user_id}",                   # Access token
+                f"account_access_token:{user_id}",           # Account access token
+                f"console_token:{user_id}",                  # Console token
+                f"login_session:{user_id}",                  # Login session
+            ]
             
-            if current_refresh_token:
-                # Delete both refresh token entries (like AccountService._delete_refresh_token)
-                refresh_token_key = f"refresh_token:{current_refresh_token.decode('utf-8')}"
-                redis_client.delete(refresh_token_key)
-                redis_client.delete(account_refresh_token_key)
+            cleared_keys = []
+            for key_pattern in redis_patterns_to_clear:
+                try:
+                    if redis_client.exists(key_pattern):
+                        # Get the token value first (might be needed for cleanup)
+                        token_value = redis_client.get(key_pattern)
+                        
+                        # Delete the key
+                        redis_client.delete(key_pattern)
+                        cleared_keys.append(key_pattern)
+                        
+                        # If this was a refresh token, also try to clear the reverse mapping
+                        if token_value and "refresh_token" in key_pattern:
+                            reverse_key = f"refresh_token:{token_value}"
+                            if redis_client.exists(reverse_key):
+                                redis_client.delete(reverse_key)
+                                cleared_keys.append(reverse_key)
+                                
+                except Exception as key_e:
+                    logging.debug(f"[LogoutService] Could not clear {key_pattern}: {key_e}")
+            
+            if cleared_keys:
+                redis_success = True
                 success_count += 1
-                logging.info(f"[LogoutService] ✅ Cleared Dify-style refresh tokens for user {user_id}")
+                logging.info(f"[LogoutService] ✅ Cleared Redis keys: {cleared_keys}")
             else:
-                # Also try other possible key formats
-                old_style_key = f"refresh_token:{user_id}"
-                if redis_client.get(old_style_key):
-                    redis_client.delete(old_style_key)
-                    success_count += 1
-                    logging.info(f"[LogoutService] ✅ Cleared old-style tokens for user {user_id}")
-                else:
-                    logging.info(f"[LogoutService] ✅ No Redis session found for user {user_id} (already logged out)")
-                    success_count += 1  # Not finding a session to clear is success
+                # No existing session found is actually success (user already logged out)
+                redis_success = True
+                success_count += 1
+                logging.info(f"[LogoutService] ✅ No Redis session found for user {user_id} (already logged out)")
             
             # Add to blacklist to prevent any cached sessions
-            redis_client.setex(f"blacklisted_user:{user_id}", 24 * 3600, "logged_out_via_casdoor")
-            logging.info(f"[LogoutService] ✅ Added user {user_id} to logout blacklist")
+            try:
+                import json
+                redis_client.setex(f"blacklisted_user:{user_id}", 24 * 3600, json.dumps({
+                    "reason": "casdoor_logout",
+                    "timestamp": datetime.datetime.utcnow().isoformat(),
+                    "cleared_keys": cleared_keys
+                }))
+                logging.info(f"[LogoutService] ✅ Added user {user_id} to logout blacklist")
+            except Exception as blacklist_e:
+                logging.warning(f"[LogoutService] Could not add to blacklist: {blacklist_e}")
             
         except Exception as e:
-            logging.warning(f"[LogoutService] Redis operation failed (this is OK if Redis is unavailable): {e}")
-            # In containerized environments, Redis might not be accessible from sidecar
-            # This is not a failure - we can still signal logout via other means
-            logging.info(f"[LogoutService] ✅ Skipped Redis cleanup - will rely on other logout methods")
-            success_count += 1  # Count as success since we have other methods
+            logging.warning(f"[LogoutService] Redis operation failed: {e}")
+            # Try one more approach - clear all possible user-related keys using pattern matching
+            try:
+                # Use Redis SCAN to find all keys containing the user ID
+                cursor = 0
+                user_keys = []
+                while True:
+                    cursor, keys = redis_client.scan(cursor, match=f"*{user_id}*", count=100)
+                    user_keys.extend(keys)
+                    if cursor == 0:
+                        break
+                
+                if user_keys:
+                    # Delete all user-related keys
+                    deleted_count = redis_client.delete(*user_keys)
+                    if deleted_count > 0:
+                        redis_success = True
+                        success_count += 1
+                        logging.info(f"[LogoutService] ✅ Cleared {deleted_count} user-related Redis keys via pattern matching")
+                    
+            except Exception as pattern_e:
+                logging.warning(f"[LogoutService] Pattern-based Redis cleanup also failed: {pattern_e}")
+                # Even if Redis fails completely, we can still signal success via other means
+                logging.info(f"[LogoutService] ✅ Skipping Redis cleanup - will rely on other logout methods")
+                success_count += 1  # Count as success since we have other methods
         
         # Step 4: Create logout signal file (additional backup method)
         total_attempts += 1
