@@ -168,11 +168,19 @@ def call_dify_logout(access_token: str) -> bool:
         
         response = requests.get(dify_logout_url, headers=headers, timeout=30)
         
+        # Log detailed response information
+        logging.info(f"📡 Dify API Response:")
+        logging.info(f"   Status Code: {response.status_code}")
+        logging.info(f"   Headers: {dict(response.headers)}")
+        logging.info(f"   Response Text: {response.text}")
+        logging.info(f"   Response Length: {len(response.text)} bytes")
+        
         if response.status_code == 200:
-            logging.info(f"Successfully logged out user from Dify")
+            logging.info(f"✅ Dify logout API returned 200 OK")
             return True
         else:
-            logging.error(f"Dify logout failed with status {response.status_code}: {response.text}")
+            logging.error(f"❌ Dify logout API failed with status {response.status_code}")
+            logging.error(f"   Response body: {response.text}")
             return False
             
     except requests.exceptions.RequestException as e:
@@ -405,7 +413,12 @@ def validate_dify_domain() -> tuple[bool, str]:
         tuple: (is_valid, constructed_url)
     """
     try:
-        if DIFY_DOMAIN.startswith(("http://", "https://")):
+        # Force HTTPS for Dify since it should always be HTTPS
+        if DIFY_DOMAIN.startswith("http://"):
+            # Convert HTTP to HTTPS
+            base_url = DIFY_DOMAIN.replace("http://", "https://", 1)
+            logging.warning(f"⚠️  Converting HTTP to HTTPS for DIFY_DOMAIN: {DIFY_DOMAIN} -> {base_url}")
+        elif DIFY_DOMAIN.startswith("https://"):
             base_url = DIFY_DOMAIN
         else:
             base_url = f"https://{DIFY_DOMAIN}"
@@ -483,6 +496,171 @@ async def test_logout(request: Request):
     except Exception as e:
         logging.exception(f"Error in test logout: {e}")
         raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.get("/webhook/debug/environment", summary="Debug environment configuration")
+async def debug_environment():
+    """Debug endpoint to check environment configuration"""
+    try:
+        from datetime import datetime
+        is_valid, logout_url = validate_dify_domain()
+        
+        env_info = {
+            "DIFY_DOMAIN": DIFY_DOMAIN,
+            "logout_url": logout_url,
+            "url_is_valid": is_valid,
+            "environment": os.environ.get("ENVIRONMENT", "unknown"),
+            "redis_url": redis_client.connection_pool.connection_kwargs.get("host", "unknown"),
+            "timestamp": datetime.utcnow().isoformat()
+        }
+        
+        logging.info(f"🔍 Environment debug info: {env_info}")
+        return {"status": "success", "data": env_info}
+    
+    except Exception as e:
+        error_msg = f"Error getting environment info: {e}"
+        logging.error(error_msg)
+        return {"status": "error", "error": error_msg}
+
+
+@router.get("/webhook/debug/test-dify-logout/{email}", summary="Test Dify logout directly")
+async def test_dify_logout(email: str):
+    """Test Dify logout by simulating a browser request"""
+    try:
+        import time
+        
+        logging.info(f"🧪 Testing Dify logout for {email}")
+        
+        # Get account and generate token
+        account_id = get_account_id_by_email(email)
+        if not account_id:
+            return {
+                "status": "error", 
+                "error": f"No account found for {email}"
+            }
+        
+        # Generate access token
+        from .services import generate_dify_access_token
+        access_token = generate_dify_access_token(account_id, expire_minutes=5)
+        
+        # Test Dify logout with different approaches
+        is_valid, logout_url = validate_dify_domain()
+        
+        if not is_valid:
+            return {
+                "status": "error",
+                "error": f"Invalid logout URL: {logout_url}"
+            }
+        
+        import requests
+        
+        # Test 1: Simple GET request (current approach)
+        try:
+            start_time = time.time()
+            response1 = requests.get(
+                logout_url,
+                headers={"Authorization": f"Bearer {access_token}"},
+                timeout=30
+            )
+            duration1 = time.time() - start_time
+            
+            test1_result = {
+                "method": "GET with Bearer token",
+                "status_code": response1.status_code,
+                "duration_ms": int(duration1 * 1000),
+                "headers": dict(response1.headers),
+                "response_text": response1.text[:500] if response1.text else None,
+                "success": response1.status_code in [200, 302, 204]
+            }
+        except Exception as e:
+            test1_result = {
+                "method": "GET with Bearer token",
+                "error": str(e),
+                "success": False
+            }
+        
+        # Test 2: POST request with Bearer token
+        try:
+            start_time = time.time()
+            response2 = requests.post(
+                logout_url,
+                headers={"Authorization": f"Bearer {access_token}"},
+                timeout=30
+            )
+            duration2 = time.time() - start_time
+            
+            test2_result = {
+                "method": "POST with Bearer token",
+                "status_code": response2.status_code,
+                "duration_ms": int(duration2 * 1000),
+                "headers": dict(response2.headers),
+                "response_text": response2.text[:500] if response2.text else None,
+                "success": response2.status_code in [200, 302, 204]
+            }
+        except Exception as e:
+            test2_result = {
+                "method": "POST with Bearer token",
+                "error": str(e),
+                "success": False
+            }
+        
+        # Test 3: GET with browser-like headers and session
+        try:
+            session = requests.Session()
+            session.headers.update({
+                "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8",
+                "Accept-Language": "en-US,en;q=0.5",
+                "Accept-Encoding": "gzip, deflate, br",
+                "Connection": "keep-alive",
+                "Upgrade-Insecure-Requests": "1",
+            })
+            
+            # First try to establish a session by accessing the main page
+            base_url = logout_url.replace("/console/api/logout", "")
+            
+            start_time = time.time()
+            response3 = session.get(
+                logout_url,
+                timeout=30,
+                allow_redirects=True
+            )
+            duration3 = time.time() - start_time
+            
+            test3_result = {
+                "method": "GET with browser session",
+                "status_code": response3.status_code,
+                "duration_ms": int(duration3 * 1000),
+                "headers": dict(response3.headers),
+                "response_text": response3.text[:500] if response3.text else None,
+                "success": response3.status_code in [200, 302, 204],
+                "final_url": response3.url
+            }
+        except Exception as e:
+            test3_result = {
+                "method": "GET with browser session",
+                "error": str(e),
+                "success": False
+            }
+        
+        result = {
+            "status": "success",
+            "email": email,
+            "account_id": account_id,
+            "logout_url": logout_url,
+            "access_token_preview": access_token[:30] + "...",
+            "tests": [test1_result, test2_result, test3_result],
+            "any_success": any([test1_result.get("success"), test2_result.get("success"), test3_result.get("success")]),
+            "timestamp": time.time()
+        }
+        
+        logging.info(f"🧪 Dify logout test completed for {email}: {result}")
+        return result
+        
+    except Exception as e:
+        error_msg = f"Error testing Dify logout: {e}"
+        logging.error(error_msg)
+        return {"status": "error", "error": error_msg}
 
 
 @router.get("/webhook/debug/{email}", summary="Debug user tokens")
@@ -642,4 +820,107 @@ async def simulate_login_tokens(request: Request):
         
     except Exception as e:
         logging.exception(f"Error in simulate login: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.post("/webhook/debug/test-dify-logout", summary="Test direct Dify logout call")
+async def test_dify_logout_direct(request: Request):
+    """
+    Test endpoint to directly call Dify logout API and see the detailed response.
+    
+    Expected payload:
+    {
+        "email": "test@example.com",
+        "include_cookies": false  // optional, tries to include browser cookies
+    }
+    """
+    try:
+        data = await request.json()
+        email = data.get('email')
+        include_cookies = data.get('include_cookies', False)
+        
+        if not email:
+            raise HTTPException(status_code=400, detail="Email is required")
+        
+        # Look up account and generate token
+        account_id = get_account_id_by_email(email)
+        if not account_id:
+            raise HTTPException(status_code=404, detail=f"No account found for email: {email}")
+        
+        from .services import generate_dify_access_token
+        access_token = generate_dify_access_token(account_id, expire_minutes=5)
+        
+        # Construct the correct URL
+        if DIFY_DOMAIN.startswith(("http://", "https://")):
+            dify_logout_url = f"{DIFY_DOMAIN}/console/api/logout"
+        else:
+            dify_logout_url = f"https://{DIFY_DOMAIN}/console/api/logout"
+        
+        # Prepare headers exactly like browser
+        headers = {
+            "Authorization": f"Bearer {access_token}",
+            "Accept": "*/*",
+            "Accept-Encoding": "gzip, deflate, br, zstd", 
+            "Accept-Language": "en-US,en;q=0.9",
+            "Content-Type": "application/json",
+            "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36",
+            "Sec-Ch-Ua": '"Chromium";v="140", "Not=A?Brand";v="24", "Google Chrome";v="140"',
+            "Sec-Ch-Ua-Mobile": "?0",
+            "Sec-Ch-Ua-Platform": '"macOS"',
+            "Sec-Fetch-Dest": "empty",
+            "Sec-Fetch-Mode": "cors", 
+            "Sec-Fetch-Site": "same-origin",
+            "Priority": "u=1, i"
+        }
+        
+        # Add cookies if requested
+        cookies = {}
+        if include_cookies:
+            cookies["console_token"] = access_token
+            cookies["locale"] = "fa-IR"
+        
+        logging.info(f"🧪 Testing direct Dify logout call")
+        logging.info(f"   URL: {dify_logout_url}")
+        logging.info(f"   Token: {access_token[:30]}...")
+        logging.info(f"   Include Cookies: {include_cookies}")
+        
+        try:
+            response = requests.get(
+                dify_logout_url, 
+                headers=headers, 
+                cookies=cookies if cookies else None,
+                timeout=30,
+                allow_redirects=False
+            )
+            
+            response_data = {
+                "status": "completed",
+                "url": dify_logout_url,
+                "method": "GET",
+                "status_code": response.status_code,
+                "headers": dict(response.headers),
+                "cookies_sent": cookies,
+                "response_text": response.text,
+                "response_size": len(response.text),
+                "successful": response.status_code == 200
+            }
+            
+            # Try to parse JSON if possible
+            try:
+                response_data["response_json"] = response.json()
+            except:
+                response_data["response_json"] = None
+                
+            return response_data
+            
+        except requests.exceptions.RequestException as e:
+            return {
+                "status": "error",
+                "url": dify_logout_url,
+                "error": str(e),
+                "error_type": type(e).__name__
+            }
+        
+    except Exception as e:
+        logging.exception(f"Error in direct Dify logout test: {e}")
         raise HTTPException(status_code=500, detail=str(e))
