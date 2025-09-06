@@ -7,6 +7,7 @@ and synchronizes them with Dify by calling the appropriate Dify API endpoints.
 
 import logging
 import os
+import time
 from typing import Dict, Any
 
 import requests
@@ -55,21 +56,29 @@ def get_user_tokens_from_redis(user_identifier: str) -> Dict[str, str]:
     tokens = {}
     
     try:
+        logging.info(f"🔍 Looking up account_id for user: {user_identifier}")
         # First, try to find the account_id from the database using email
         account_id = get_account_id_by_email(user_identifier)
         
         if account_id:
+            logging.info(f"✅ Found account_id in database: {account_id}")
             # Look up refresh token for this account
             refresh_token = redis_client.get(f"account_refresh_token:{account_id}")
             if refresh_token:
                 tokens['refresh_token'] = refresh_token
                 tokens['account_id'] = account_id
-                logging.info(f"Found tokens for user {user_identifier} (account_id: {account_id})")
+                logging.info(f"✅ Found refresh token in Redis for account {account_id}")
                 return tokens
+            else:
+                logging.warning(f"⚠️  No refresh token found in Redis for account {account_id}")
+        else:
+            logging.warning(f"⚠️  No account found in database for email: {user_identifier}")
         
         # Fallback: search through all refresh tokens
+        logging.info(f"🔄 Trying fallback method - scanning all Redis tokens")
         pattern = "account_refresh_token:*"
         refresh_keys = redis_client.keys(pattern)
+        logging.info(f"🔍 Found {len(refresh_keys)} refresh token keys in Redis")
         
         for key in refresh_keys:
             account_id = key.split(":")[-1]
@@ -79,12 +88,15 @@ def get_user_tokens_from_redis(user_identifier: str) -> Dict[str, str]:
                 # You might need to enhance this by checking user mapping in database
                 tokens['refresh_token'] = refresh_token
                 tokens['account_id'] = account_id
-                logging.info(f"Found tokens using fallback method for {user_identifier}")
+                logging.info(f"✅ Found tokens using fallback method for account {account_id}")
                 break
                 
     except Exception as e:
-        logging.error(f"Error retrieving tokens from Redis: {e}")
+        logging.error(f"❌ Error retrieving tokens from Redis: {e}")
         
+    if not tokens:
+        logging.warning(f"❌ No tokens found for user {user_identifier}")
+    
     return tokens
 
 
@@ -96,6 +108,7 @@ def get_account_id_by_email(email: str) -> str:
     :return: Account ID if found, None otherwise
     """
     try:
+        logging.info(f"🔍 Searching database for email: {email}")
         engine = create_engine(DATABASE_URL)
         Base = automap_base()
         Base.prepare(engine, reflect=True)
@@ -103,7 +116,7 @@ def get_account_id_by_email(email: str) -> str:
         session = Session()
         
         if "accounts" not in Base.classes.keys():
-            logging.error("Accounts table not found in database schema")
+            logging.error("❌ Accounts table not found in database schema")
             return None
             
         Account = Base.classes.accounts
@@ -111,13 +124,14 @@ def get_account_id_by_email(email: str) -> str:
         session.close()
         
         if account:
+            logging.info(f"✅ Found account in database: ID={account.id}, Name={getattr(account, 'name', 'N/A')}")
             return str(account.id)
         else:
-            logging.warning(f"No account found for email: {email}")
+            logging.warning(f"⚠️  No account found in database for email: {email}")
             return None
             
     except Exception as e:
-        logging.error(f"Error looking up account by email {email}: {e}")
+        logging.error(f"❌ Error looking up account by email {email}: {e}")
         return None
 
 
@@ -246,50 +260,63 @@ async def handle_casdoor_webhook(request: Request):
     try:
         # Parse the webhook payload
         payload_data = await request.json()
-        logging.info(f"Received Casdoor webhook: {payload_data}")
+        logging.info(f"🔔 Received Casdoor webhook: {payload_data}")
         
         # Validate payload structure
         try:
             payload = CasdoorWebhookPayload(**payload_data)
         except Exception as e:
-            logging.error(f"Invalid webhook payload structure: {e}")
+            logging.error(f"❌ Invalid webhook payload structure: {e}")
             raise HTTPException(status_code=400, detail=f"Invalid payload structure: {str(e)}")
         
         # Check if this is a logout action
+        logging.info(f"🔍 Webhook action: '{payload.action}'")
         if payload.action.lower() != "logout":
-            logging.info(f"Ignoring non-logout action: {payload.action}")
+            logging.info(f"⏭️  Ignoring non-logout action: {payload.action}")
             return {"status": "ignored", "reason": f"Action {payload.action} not handled"}
+        
+        logging.info(f"🚪 Processing logout webhook for action: {payload.action}")
         
         # Extract user identifier
         user_identifier = extract_user_identifier(payload)
+        logging.info(f"👤 Extracted user identifier: {user_identifier}")
         
         # Get user tokens from Redis
+        logging.info(f"🔍 Looking up tokens for user: {user_identifier}")
         tokens = get_user_tokens_from_redis(user_identifier)
         
         if not tokens:
-            logging.warning(f"No tokens found for user {user_identifier}")
+            logging.warning(f"⚠️  No tokens found for user {user_identifier}")
             return {"status": "warning", "message": "No active session found for user"}
+        
+        logging.info(f"✅ Found tokens for user {user_identifier}: {list(tokens.keys())}")
         
         # We need to generate an access token to call Dify logout
         # Since we have the account_id, we can generate a temporary access token
         account_id = tokens.get('account_id')
         if account_id:
+            logging.info(f"🎫 Generating temporary access token for account: {account_id}")
             # Import here to avoid circular imports
             from .services import generate_dify_access_token
             
             # Generate a short-lived access token just for the logout call
             access_token = generate_dify_access_token(account_id, expire_minutes=5)
+            logging.info(f"✅ Generated access token: {access_token[:30]}...")
             
             # Call Dify logout endpoint
+            logging.info(f"📞 Calling Dify logout API for user {user_identifier}")
             logout_success = call_dify_logout(access_token)
+            logging.info(f"🎯 Dify logout result: {'SUCCESS' if logout_success else 'FAILED'}")
             
             if logout_success:
                 # Clean up tokens from Redis
                 refresh_token = tokens.get('refresh_token')
                 if refresh_token:
+                    logging.info(f"🧹 Cleaning up tokens for account {account_id}")
                     cleanup_user_tokens(account_id, refresh_token)
+                    logging.info(f"✅ Token cleanup completed")
                 
-                logging.info(f"Successfully processed logout for user {user_identifier}")
+                logging.info(f"🎉 Successfully processed logout for user {user_identifier}")
                 return {
                     "status": "success",
                     "message": f"User {user_identifier} logged out successfully from Dify",
@@ -297,7 +324,7 @@ async def handle_casdoor_webhook(request: Request):
                     "account_id": account_id
                 }
             else:
-                logging.error(f"Failed to logout user {user_identifier} from Dify")
+                logging.error(f"❌ Failed to logout user {user_identifier} from Dify")
                 return {
                     "status": "error",
                     "message": "Failed to logout from Dify",
@@ -432,4 +459,107 @@ async def test_logout(request: Request):
         
     except Exception as e:
         logging.exception(f"Error in test logout: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.get("/webhook/debug/{email}", summary="Debug user tokens")
+def debug_user_tokens(email: str):
+    """
+    Debug endpoint to check user tokens and database records.
+    
+    This endpoint helps troubleshoot why a user's logout might not be working.
+    """
+    try:
+        debug_info = {
+            "email": email,
+            "timestamp": time.time(),
+        }
+        
+        # Check database for user account
+        logging.info(f"🔍 Debug: Looking up account for {email}")
+        account_id = get_account_id_by_email(email)
+        debug_info["account_found"] = account_id is not None
+        debug_info["account_id"] = account_id
+        
+        if account_id:
+            # Check Redis for tokens
+            refresh_token = redis_client.get(f"account_refresh_token:{account_id}")
+            debug_info["redis_refresh_token_found"] = refresh_token is not None
+            if refresh_token:
+                debug_info["refresh_token_preview"] = refresh_token[:20] + "..."
+            
+            # Check if reverse mapping exists
+            if refresh_token:
+                reverse_mapping = redis_client.get(f"refresh_token:{refresh_token}")
+                debug_info["redis_reverse_mapping"] = reverse_mapping == account_id
+        
+        # Check all Redis keys for debugging
+        all_account_keys = redis_client.keys("account_refresh_token:*")
+        all_refresh_keys = redis_client.keys("refresh_token:*")
+        debug_info["total_account_tokens"] = len(all_account_keys)
+        debug_info["total_refresh_tokens"] = len(all_refresh_keys)
+        
+        # Test token generation
+        if account_id:
+            from .services import generate_dify_access_token
+            try:
+                test_token = generate_dify_access_token(account_id, expire_minutes=5)
+                debug_info["token_generation_works"] = True
+                debug_info["test_token_preview"] = test_token[:30] + "..."
+            except Exception as e:
+                debug_info["token_generation_works"] = False
+                debug_info["token_generation_error"] = str(e)
+        
+        # Test Dify URL construction
+        is_valid, constructed_url = validate_dify_domain()
+        debug_info["dify_url_valid"] = is_valid
+        debug_info["dify_logout_url"] = constructed_url
+        
+        return debug_info
+        
+    except Exception as e:
+        logging.exception(f"Error in debug endpoint: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.get("/webhook/debug/redis", summary="Debug Redis tokens")
+def debug_redis_tokens():
+    """
+    Debug endpoint to see all tokens in Redis.
+    
+    This helps understand what tokens are actually stored.
+    """
+    try:
+        # Get all account refresh tokens
+        account_keys = redis_client.keys("account_refresh_token:*")
+        refresh_keys = redis_client.keys("refresh_token:*")
+        
+        account_tokens = {}
+        for key in account_keys:
+            account_id = key.split(":")[-1]
+            token = redis_client.get(key)
+            if token:
+                account_tokens[account_id] = token[:20] + "..."
+        
+        refresh_tokens = {}
+        for key in refresh_keys:
+            token = key.split(":")[-1]
+            account_id = redis_client.get(key)
+            if account_id:
+                refresh_tokens[token[:20] + "..."] = account_id
+        
+        return {
+            "total_account_tokens": len(account_keys),
+            "total_refresh_tokens": len(refresh_keys),
+            "account_tokens": account_tokens,
+            "refresh_tokens": refresh_tokens,
+            "redis_info": {
+                "connected": test_redis_connection(),
+                "keys_pattern_account": "account_refresh_token:*",
+                "keys_pattern_refresh": "refresh_token:*"
+            }
+        }
+        
+    except Exception as e:
+        logging.exception(f"Error in Redis debug endpoint: {e}")
         raise HTTPException(status_code=500, detail=str(e))
