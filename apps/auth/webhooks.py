@@ -39,28 +39,51 @@ def extract_user_id(payload: dict) -> Tuple[Optional[str], Optional[str]]:
     user_name = None
     user_email = None
     
+    # Enhanced logging for debugging
+    logging.info(f"[ExtractUser] Processing payload fields:")
+    logging.info(f"[ExtractUser] - extendedUser: {payload.get('extendedUser')}")
+    logging.info(f"[ExtractUser] - user: '{payload.get('user')}'")
+    logging.info(f"[ExtractUser] - owner: '{payload.get('owner')}'")
+    logging.info(f"[ExtractUser] - clientIp: '{payload.get('clientIp')}'")
+    
     # 1. Check extendedUser first (primary source for Casdoor webhooks)
-    extended_user = payload.get("extendedUser", {})
-    if isinstance(extended_user, dict):
+    extended_user = payload.get("extendedUser")
+    if extended_user and isinstance(extended_user, dict):
         user_id = extended_user.get("id")  # UUID format like "9eb20f79-3bb5-4e74-99ac-39e3b9a171e8"
         user_name = extended_user.get("name")  # Username like "admin"
         user_email = extended_user.get("email")  # Email like "admin@example.com"
+        logging.info(f"[ExtractUser] From extendedUser - ID: {user_id}, Name: {user_name}, Email: {user_email}")
+    else:
+        logging.warning(f"[ExtractUser] extendedUser is None or not a dict: {extended_user}")
     
     # 2. Check user field (fallback - this is usually just the username string)
-    if not user_name:
-        user = payload.get("user")
-        if isinstance(user, str):
-            user_name = user
-            # If we don't have user_id yet, use the username as identifier
-            if not user_id:
-                user_id = user
+    user_field = payload.get("user")
+    if user_field and isinstance(user_field, str) and user_field.strip():
+        if not user_name:
+            user_name = user_field.strip()
+        # If we don't have user_id yet, use the username as identifier
+        if not user_id:
+            user_id = user_field.strip()
+        logging.info(f"[ExtractUser] From user field - using: {user_field}")
+    else:
+        logging.warning(f"[ExtractUser] user field is empty or invalid: '{user_field}'")
     
-    # 3. Use email as fallback identifier if no other ID found
+    # 3. Check owner field as additional fallback
+    owner_field = payload.get("owner")
+    if owner_field and isinstance(owner_field, str) and owner_field.strip():
+        if not user_name and owner_field != "built-in":
+            user_name = owner_field.strip()
+            logging.info(f"[ExtractUser] Using owner as fallback: {owner_field}")
+        if not user_id and owner_field != "built-in":
+            user_id = owner_field.strip()
+    
+    # 4. Use email as fallback identifier if no other ID found
     if not user_id and user_email:
         user_id = user_email
+        logging.info(f"[ExtractUser] Using email as fallback ID: {user_email}")
     
-    # Log extraction for debugging
-    logging.info(f"[ExtractUser] Extracted - ID: {user_id}, Name: {user_name}, Email: {user_email}")
+    # Final extraction result
+    logging.info(f"[ExtractUser] FINAL RESULT - ID: '{user_id}', Name: '{user_name}'")
     
     return user_id, user_name
 
@@ -94,58 +117,94 @@ async def casdoor_logout_webhook(request: Request):
     :return: Status response
     """
     start_time = time.time()
+    client_ip = request.headers.get("x-forwarded-for") or request.client.host
+    
+    logging.info(f"[LogoutWebhook] === NEW WEBHOOK REQUEST from {client_ip} ===")
     
     # Get and parse JSON payload
     try:
         body = await request.body()
         payload = json.loads(body.decode())
-        logging.info(f"[LogoutWebhook] Received payload: {json.dumps(payload, indent=2)}")
+        
+        # Enhanced payload logging
+        logging.info(f"[LogoutWebhook] Payload summary:")
+        logging.info(f"[LogoutWebhook] - Action: '{payload.get('action')}'")
+        logging.info(f"[LogoutWebhook] - User: '{payload.get('user')}'") 
+        logging.info(f"[LogoutWebhook] - Owner: '{payload.get('owner')}'")
+        logging.info(f"[LogoutWebhook] - Organization: '{payload.get('organization')}'")
+        logging.info(f"[LogoutWebhook] - Client IP: '{payload.get('clientIp')}'")
+        logging.info(f"[LogoutWebhook] - Extended User: {type(payload.get('extendedUser'))} = {payload.get('extendedUser')}")
+        logging.info(f"[LogoutWebhook] - Full payload: {json.dumps(payload, indent=2)}")
+        
     except json.JSONDecodeError as e:
-        logging.error(f"[LogoutWebhook] Invalid JSON payload: {e}")
+        logging.error(f"[LogoutWebhook] Invalid JSON payload from {client_ip}: {e}")
         raise HTTPException(status_code=400, detail="Invalid JSON payload")
     except Exception as e:
-        logging.error(f"[LogoutWebhook] Failed to read request body: {e}")
+        logging.error(f"[LogoutWebhook] Failed to read request body from {client_ip}: {e}")
         raise HTTPException(status_code=400, detail="Failed to read request body")
     
     # Check if this is a logout action
     action = payload.get("action", "").lower()
-    logging.info(f"[LogoutWebhook] Received webhook: action={action}")
+    logging.info(f"[LogoutWebhook] Processing action: '{action}'")
     
     # For Casdoor, the action should be "logout" for logout events
     if action != "logout":
-        logging.info(f"[LogoutWebhook] Ignoring non-logout action: {action}")
+        logging.info(f"[LogoutWebhook] Ignoring non-logout action: '{action}'")
         return {
             "status": "ignored", 
             "reason": f"Action '{action}' is not logout",
             "timestamp": int(time.time())
         }
     
-    # Extract user identifier
+    # Extract user identifier with enhanced logging
+    logging.info(f"[LogoutWebhook] Starting user extraction...")
     user_id, user_name = extract_user_id(payload)
+    
+    # More detailed error handling for missing user info
     if not user_id and not user_name:
-        logging.error("[LogoutWebhook] No user identifier found in webhook payload")
-        logging.error(f"[LogoutWebhook] Full payload for debugging: {payload}")
-        raise HTTPException(status_code=400, detail="No user identifier found in webhook payload")
+        logging.error(f"[LogoutWebhook] ❌ CRITICAL: No user identifier found!")
+        logging.error(f"[LogoutWebhook] This usually means:")
+        logging.error(f"[LogoutWebhook] 1. 'Extended user fields' is NOT enabled in Casdoor webhook config")
+        logging.error(f"[LogoutWebhook] 2. The user field is empty in the webhook") 
+        logging.error(f"[LogoutWebhook] 3. The webhook is triggered without proper user context")
+        logging.error(f"[LogoutWebhook] 📋 ACTION REQUIRED: Enable 'Extended user fields' in Casdoor webhook settings")
+        
+        # Return more helpful error message
+        raise HTTPException(
+            status_code=400, 
+            detail={
+                "error": "No user identifier found in webhook payload",
+                "solution": "Enable 'Extended user fields' in Casdoor webhook configuration",
+                "payload_received": {
+                    "action": action,
+                    "user": payload.get("user"),
+                    "extendedUser": payload.get("extendedUser"),
+                    "owner": payload.get("owner")
+                }
+            }
+        )
     
     # Clear user tokens (prefer user_name for consistency with login process)
     identifier = user_name or user_id
+    logging.info(f"[LogoutWebhook] 🎯 Attempting to clear tokens for user: '{identifier}'")
+    
     success = clear_user_tokens(identifier)
     
     if success:
         processing_time = (time.time() - start_time) * 1000
-        logging.info(f"[LogoutWebhook] Successfully processed logout for user {identifier} in {processing_time:.2f}ms")
+        logging.info(f"[LogoutWebhook] ✅ SUCCESS: User '{identifier}' logged out successfully in {processing_time:.2f}ms")
         
         return {
             "status": "success",
-            "message": f"User {identifier} logged out successfully",
+            "message": f"User '{identifier}' logged out successfully",
             "user_id": user_id,
             "user_name": user_name,
             "processing_time_ms": round(processing_time, 2),
             "timestamp": int(time.time())
         }
     else:
-        logging.error(f"[LogoutWebhook] Failed to clear tokens for user {identifier}")
-        raise HTTPException(status_code=500, detail="Failed to clear user tokens")
+        logging.error(f"[LogoutWebhook] ❌ FAILED: Could not clear tokens for user '{identifier}'")
+        raise HTTPException(status_code=500, detail=f"Failed to clear user tokens for '{identifier}'")
 
 @router.post("/webhook/logout/simple", summary="Simple logout webhook")
 async def simple_logout_webhook(request: Request):
@@ -227,8 +286,23 @@ async def webhook_status():
             "step5": "Set Method: POST",
             "step6": "Set Content-Type: application/json",
             "step7": "Select Events: logout",
-            "step8": "Leave headers empty (no authentication required)",
-            "step9": "Save and activate the webhook"
+            "step8": "⚠️ CRITICAL: Enable 'Extended user fields' checkbox",
+            "step9": "Leave headers empty (no authentication required)",
+            "step10": "Save and activate the webhook"
+        },
+        "troubleshooting": {
+            "common_errors": {
+                "no_user_identifier": {
+                    "error": "No user identifier found in webhook payload",
+                    "cause": "Extended user fields not enabled in Casdoor webhook",
+                    "solution": "Enable 'Extended user fields' checkbox in Casdoor webhook configuration"
+                },
+                "empty_extended_user": {
+                    "error": "extendedUser is None",
+                    "cause": "Webhook triggered without user context or Extended user fields disabled",
+                    "solution": "Ensure Extended user fields is enabled and webhook is properly configured"
+                }
+            }
         },
         "timestamp": int(time.time())
     }
