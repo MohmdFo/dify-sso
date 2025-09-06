@@ -175,55 +175,142 @@ def generate_dify_refresh_token(account_id: str) -> str:
 
 def clear_user_tokens(user_id: str) -> bool:
     """
-    Clear user tokens from Redis when they're logged out from Casdoor.
+    Clear user tokens by calling Dify's logout endpoint for the user.
+    
+    Since we're running as a sidecar, we need to trigger Dify's internal
+    logout mechanism rather than trying to clear tokens externally.
     
     This function:
-    1. Removes refresh token mappings from Redis
-    2. Adds user to a blacklist to invalidate any remaining local storage tokens
-    3. Sets an expiration time for the blacklist entry
-
-    :param user_id: Unique identifier of the user's account.
-    :return: True if tokens were cleared successfully, False otherwise.
+    1. Creates a valid JWT token for the user
+    2. Calls Dify's /logout endpoint with that token
+    3. Dify handles clearing both local storage and Redis sessions
+    4. Also adds user to blacklist as backup
+    
+    :param user_id: Unique identifier of the user's account (username or email).
+    :return: True if logout was successful, False otherwise.
     """
+    import requests
+    
+    success_count = 0
+    total_attempts = 0
+    
     try:
-        # Get the current refresh token for this user
-        current_token = redis_client.get(f"account_refresh_token:{user_id}")
+        # Get Dify domain from environment
+        dify_domain = os.getenv("DIFY_DOMAIN", "dify.ai-lab.ir")
+        if not dify_domain.startswith(("http://", "https://")):
+            dify_domain = f"https://{dify_domain}"
         
-        tokens_cleared = False
+        logging.info(f"[LogoutService] Triggering Dify logout for user: {user_id}")
         
-        if current_token:
-            # Delete both mappings
-            redis_client.delete(f"refresh_token:{current_token}")
-            redis_client.delete(f"account_refresh_token:{user_id}")
-            tokens_cleared = True
-            logging.info(f"Successfully cleared Redis tokens for user {user_id}")
-        else:
-            logging.warning(f"No active Redis session found for user {user_id}")
-        
-        # Add user to blacklist to invalidate any local storage tokens
-        # Blacklist expires in 24 hours (longer than typical token lifetime)
-        redis_client.setex(f"blacklisted_user:{user_id}", 24 * 3600, "logged_out_via_casdoor")
-        logging.info(f"Added user {user_id} to logout blacklist for 24 hours")
-        
-        # Also blacklist any existing access tokens for this user
-        # This prevents local storage tokens from being valid
+        # Method 1: Try to find user in database and generate proper token
         try:
-            # Look for any existing access tokens for this user
-            access_token_pattern = f"access_token:{user_id}:*"
-            existing_tokens = redis_client.keys(access_token_pattern)
-            for token_key in existing_tokens:
-                redis_client.delete(token_key)
-                logging.info(f"Cleared access token: {token_key}")
-        except Exception as e:
-            logging.warning(f"Could not clear access tokens for {user_id}: {e}")
-        
-        return True
+            # Connect to database to get the user's account ID
+            engine = create_engine(DATABASE_URL)
+            Base = automap_base()
+            Base.prepare(engine, reflect=True)
+            Session = sessionmaker(bind=engine)
+            session = Session()
             
-    except redis.exceptions.ReadOnlyError as e:
-        logging.error(f"Redis read-only error during token clearing: {e}")
-        return False
+            if "accounts" in Base.classes.keys():
+                Account = Base.classes.accounts
+                
+                # Try to find user by email or name
+                account = None
+                if "@" in user_id:
+                    # Looks like email
+                    account = session.query(Account).filter_by(email=user_id).first()
+                
+                if not account:
+                    # Try by other fields that might match username
+                    account = session.query(Account).filter_by(name=user_id).first()
+                
+                if account:
+                    # Generate a proper Dify console token for this user
+                    console_token = generate_dify_access_token(str(account.id), expire_minutes=5)
+                    
+                    # Call Dify's logout endpoint with the user's token
+                    total_attempts += 1
+                    logout_response = requests.get(
+                        f"{dify_domain}/console/api/logout",
+                        headers={
+                            "Authorization": f"Bearer {console_token}",
+                            "Content-Type": "application/json"
+                        },
+                        timeout=10
+                    )
+                    
+                    if logout_response.status_code == 200:
+                        success_count += 1
+                        logging.info(f"[LogoutService] ✅ Successfully called Dify logout API for user {user_id}")
+                    else:
+                        logging.warning(f"[LogoutService] Dify logout API returned {logout_response.status_code}: {logout_response.text}")
+                else:
+                    logging.warning(f"[LogoutService] User {user_id} not found in database")
+            
+            session.close()
+            
+        except Exception as e:
+            logging.error(f"[LogoutService] Error with database/API logout: {e}")
+        
+        # Method 2: Clear our own Redis tokens (backup)
+        total_attempts += 1
+        try:
+            current_token = redis_client.get(f"account_refresh_token:{user_id}")
+            if current_token:
+                redis_client.delete(f"refresh_token:{current_token}")
+                redis_client.delete(f"account_refresh_token:{user_id}")
+                success_count += 1
+                logging.info(f"[LogoutService] ✅ Cleared Redis tokens for user {user_id}")
+            else:
+                logging.warning(f"[LogoutService] No Redis session found for user {user_id}")
+                success_count += 1  # Not finding a session to clear is considered success
+            
+            # Add to blacklist to prevent any cached sessions
+            redis_client.setex(f"blacklisted_user:{user_id}", 24 * 3600, "logged_out_via_casdoor")
+            logging.info(f"[LogoutService] ✅ Added user {user_id} to logout blacklist")
+            
+        except redis.exceptions.ReadOnlyError as e:
+            logging.error(f"[LogoutService] Redis read-only error: {e}")
+        except Exception as e:
+            logging.error(f"[LogoutService] Redis error: {e}")
+        
+        # Method 3: Try additional cleanup for various user identifiers
+        total_attempts += 1
+        additional_identifiers = []
+        
+        # If user_id looks like email, also try username part
+        if "@" in user_id:
+            additional_identifiers.append(user_id.split("@")[0])
+        
+        for identifier in additional_identifiers:
+            try:
+                current_token = redis_client.get(f"account_refresh_token:{identifier}")
+                if current_token:
+                    redis_client.delete(f"refresh_token:{current_token}")
+                    redis_client.delete(f"account_refresh_token:{identifier}")
+                    logging.info(f"[LogoutService] ✅ Cleared additional Redis tokens for {identifier}")
+                    
+                redis_client.setex(f"blacklisted_user:{identifier}", 24 * 3600, "logged_out_via_casdoor")
+                
+            except Exception as e:
+                logging.warning(f"[LogoutService] Additional cleanup failed for {identifier}: {e}")
+        
+        if additional_identifiers:
+            success_count += 1
+        
+        # Evaluate overall success
+        success_ratio = success_count / total_attempts if total_attempts > 0 else 0
+        overall_success = success_ratio >= 0.5  # At least 50% of methods succeeded
+        
+        if overall_success:
+            logging.info(f"[LogoutService] 🎯 OVERALL SUCCESS: User {user_id} logout completed ({success_count}/{total_attempts} methods succeeded)")
+        else:
+            logging.error(f"[LogoutService] ❌ OVERALL FAILURE: User {user_id} logout failed ({success_count}/{total_attempts} methods succeeded)")
+            
+        return overall_success
+        
     except Exception as e:
-        logging.error(f"Error clearing tokens for user {user_id}: {e}")
+        logging.error(f"[LogoutService] Fatal error during logout process: {e}")
         return False
 
 

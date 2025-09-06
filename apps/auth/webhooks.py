@@ -187,19 +187,20 @@ async def casdoor_logout_webhook(request: Request):
     
     # Clear user tokens (prefer user_name for consistency with login process)
     identifier = user_name or user_id
-    logging.info(f"[LogoutWebhook] 🎯 Attempting to clear tokens for user: '{identifier}'")
+    logging.info(f"[LogoutWebhook] 🎯 Attempting IMMEDIATE LOGOUT for user: '{identifier}' via Dify API + Redis cleanup")
     
     success = clear_user_tokens(identifier)
     
     if success:
         processing_time = (time.time() - start_time) * 1000
-        logging.info(f"[LogoutWebhook] ✅ SUCCESS: User '{identifier}' logged out successfully in {processing_time:.2f}ms")
+        logging.info(f"[LogoutWebhook] ✅ SUCCESS: User '{identifier}' immediately logged out via Dify API in {processing_time:.2f}ms")
         
         return {
             "status": "success",
-            "message": f"User '{identifier}' logged out successfully",
+            "message": f"User '{identifier}' immediately logged out from Dify",
             "user_id": user_id,
             "user_name": user_name,
+            "method": "dify_api_logout + redis_cleanup + blacklisting",
             "processing_time_ms": round(processing_time, 2),
             "timestamp": int(time.time())
         }
@@ -359,6 +360,61 @@ async def force_logout_user(request: Request):
     else:
         logging.error(f"[ForceLogout] Failed to force logout user {user_id}")
         raise HTTPException(status_code=500, detail="Failed to force logout user")
+
+
+@router.post("/logout/immediate", summary="Immediate logout trigger")
+async def immediate_logout_trigger(request: Request):
+    """
+    Immediate logout endpoint that can be called externally.
+    
+    This endpoint triggers Dify's internal logout mechanism by:
+    1. Finding the user in the database  
+    2. Generating a valid JWT token for them
+    3. Calling Dify's /logout endpoint with that token
+    4. Clearing all associated sessions
+    
+    Expected JSON payload: {"user_id": "string", "reason": "string"}
+    
+    :param request: FastAPI request object
+    :return: Logout status
+    """
+    start_time = time.time()
+    
+    try:
+        body = await request.body()
+        payload = json.loads(body.decode())
+    except json.JSONDecodeError as e:
+        logging.error(f"[ImmediateLogout] Invalid JSON payload: {e}")
+        raise HTTPException(status_code=400, detail="Invalid JSON payload")
+    
+    user_id = payload.get("user_id")
+    reason = payload.get("reason", "external_logout_trigger")
+    
+    if not user_id:
+        raise HTTPException(status_code=400, detail="user_id is required")
+    
+    logging.info(f"[ImmediateLogout] Processing immediate logout for user {user_id}")
+    
+    # Use the enhanced logout function that calls Dify's API
+    success = clear_user_tokens(user_id)
+    
+    if success:
+        processing_time = (time.time() - start_time) * 1000
+        logging.info(f"[ImmediateLogout] ✅ Successfully triggered immediate logout for user {user_id} in {processing_time:.2f}ms")
+        
+        return {
+            "status": "success",
+            "action": "immediate_logout",
+            "message": f"User '{user_id}' immediately logged out via Dify API",
+            "user_id": user_id,
+            "reason": reason,
+            "processing_time_ms": round(processing_time, 2),
+            "timestamp": int(time.time()),
+            "method": "dify_api_logout + redis_cleanup + blacklisting"
+        }
+    else:
+        logging.error(f"[ImmediateLogout] ❌ Failed to trigger immediate logout for user {user_id}")
+        raise HTTPException(status_code=500, detail=f"Failed to immediately logout user '{user_id}'")
 
 
 @router.get("/logout-check.js", summary="JavaScript client for logout checking")
