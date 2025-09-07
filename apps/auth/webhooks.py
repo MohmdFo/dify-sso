@@ -293,8 +293,8 @@ async def handle_casdoor_webhook(request: Request):
         
         # Extract user identifier
         user_identifier = extract_user_identifier(payload)
-        logging.info(f"👤 Extracted user identifier: {user_identifier}")
-        
+        logging.warning(f"👤 Extracted user identifier: {user_identifier}")
+
         # Get user tokens from Redis
         logging.info(f"🔍 Looking up tokens for user: {user_identifier}")
         tokens = get_user_tokens_from_redis(user_identifier)
