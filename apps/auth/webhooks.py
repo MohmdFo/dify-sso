@@ -1,3 +1,4 @@
+""" This file has been cleared as part of the patch. """
 """
 Webhook handlers for Casdoor events.
 
