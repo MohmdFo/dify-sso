@@ -215,7 +215,6 @@ def extract_user_identifier(payload: CasdoorWebhookPayload) -> str:
     """
     # Try multiple fields to find user identifier
     extended_user = payload.extendedUser or {}
-    logging.warning(f"Exxtended user: {extended_user}")
     
     # Priority order: email > name > displayName > user field from main payload
     user_identifier = (
@@ -242,16 +241,19 @@ def extract_user_identifier(payload: CasdoorWebhookPayload) -> str:
     return user_identifier
 
 
-@router.post("/webhook", summary="Handle Casdoor webhooks")
+@router.post("/webhook", summary="Handle Casdoor webhooks (POST)")
+@router.get("/webhook", summary="Handle Casdoor webhooks (GET)")
 async def handle_casdoor_webhook(request: Request):
     """
-    Handle incoming webhooks from Casdoor.
+    Handle incoming webhooks from Casdoor via both GET and POST methods.
     
     This endpoint receives webhook events from Casdoor, particularly logout events,
     and synchronizes the logout with Dify by calling Dify's logout API.
     
-    The webhook will look for the console_token in the user's cookies (if available)
+    The webhook will look for the console_token in Redis (stored during login)
     and use it to call Dify's logout endpoint with the exact same token.
+    
+    Supports both POST (with JSON payload) and GET (with query parameters).
     
     Expected webhook payload format from Casdoor:
     {
@@ -275,6 +277,146 @@ async def handle_casdoor_webhook(request: Request):
     }
     """
     try:
+        # Handle both GET and POST requests
+        if request.method == "GET":
+            # For GET requests, extract data from query parameters
+            query_params = dict(request.query_params)
+            logging.info(f"🔔 Received Casdoor webhook (GET): {query_params}")
+            
+            # Convert query params to expected payload format
+            payload_data = {
+                "id": int(query_params.get("id", "0")),
+                "owner": query_params.get("owner", ""),
+                "name": query_params.get("name", ""),
+                "createdTime": query_params.get("createdTime", ""),
+                "organization": query_params.get("organization", ""),
+                "clientIp": query_params.get("clientIp", ""),
+                "user": query_params.get("user", ""),
+                "method": query_params.get("method", "GET"),
+                "requestUri": query_params.get("requestUri", ""),
+                "action": query_params.get("action", ""),
+                "isTriggered": query_params.get("isTriggered", "false").lower() == "true",
+                "object": query_params.get("object", ""),
+                "extendedUser": {
+                    "name": query_params.get("extendedUser.name", ""),
+                    "email": query_params.get("extendedUser.email", ""),
+                    "displayName": query_params.get("extendedUser.displayName", ""),
+                    "firstName": query_params.get("extendedUser.firstName", ""),
+                    "lastName": query_params.get("extendedUser.lastName", "")
+                }
+            }
+        else:
+            # For POST requests, parse JSON payload as before
+            payload_data = await request.json()
+            logging.info(f"🔔 Received Casdoor webhook (POST): {payload_data}")
+        
+        # Validate payload structure
+        try:
+            payload = CasdoorWebhookPayload(**payload_data)
+        except Exception as e:
+            logging.error(f"❌ Invalid webhook payload structure: {e}")
+            raise HTTPException(status_code=400, detail=f"Invalid payload structure: {str(e)}")
+        
+        # Check if this is a logout action
+        logging.info(f"🔍 Webhook action: '{payload.action}'")
+        if payload.action.lower() != "logout":
+            logging.info(f"⏭️  Ignoring non-logout action: {payload.action}")
+            return {"status": "ignored", "reason": f"Action {payload.action} not handled"}
+        
+        logging.info(f"🚪 Processing logout webhook for action: {payload.action}")
+        
+        # Extract user identifier
+        user_identifier = extract_user_identifier(payload)
+        logging.warning(f"👤 Extracted user identifier: {user_identifier}")
+
+        # Look for console_token in Redis (stored during login)
+        redis_key = f"user_console_token:{user_identifier.lower()}"
+        logging.info(f"🔍 Looking for console_token in Redis with key: {redis_key}")
+        
+        console_token = redis_client.get(redis_key)
+        
+        if console_token:
+            logging.info(f"✅ Found console_token in Redis for user {user_identifier}: {console_token[:30]}...")
+            logging.info(f"🎯 Console token length: {len(console_token)} characters")
+            
+            # Call Dify logout endpoint directly with the console_token
+            logging.info(f"📞 Calling Dify logout API with console_token for user {user_identifier}")
+            logout_success = call_dify_logout(console_token)
+            logging.info(f"🎯 Dify logout result: {'SUCCESS' if logout_success else 'FAILED'}")
+            
+            if logout_success:
+                # Clean up console_token from Redis
+                logging.info(f"🧹 Cleaning up console_token for user {user_identifier}")
+                redis_client.delete(redis_key)
+                
+                # Also clean up any other Redis tokens if they exist
+                logging.info(f"🧹 Checking for additional tokens to clean up for user {user_identifier}")
+                tokens = get_user_tokens_from_redis(user_identifier)
+                if tokens:
+                    refresh_token = tokens.get('refresh_token')
+                    account_id = tokens.get('account_id')
+                    if refresh_token and account_id:
+                        logging.info(f"🧹 Cleaning up additional Redis tokens for account {account_id}")
+                        cleanup_user_tokens(account_id, refresh_token)
+                        # Also clean up the console_token by account_id if it exists
+                        redis_client.delete(f"console_token:{account_id}")
+                        logging.info(f"✅ Complete token cleanup completed")
+                else:
+                    logging.info(f"ℹ️  No additional Redis tokens to clean up")
+                
+                logging.info(f"🎉 Successfully logged out user {user_identifier} from Dify using console_token")
+                return {
+                    "status": "success",
+                    "message": f"User {user_identifier} logged out successfully from Dify using console_token",
+                    "user": user_identifier,
+                    "token_source": "console_token_from_redis",
+                    "method": request.method
+                }
+            else:
+                logging.error(f"❌ Failed to logout user {user_identifier} from Dify using console_token")
+                return {
+                    "status": "error",
+                    "message": f"Failed to logout from Dify using console_token",
+                    "user": user_identifier,
+                    "token_source": "console_token_from_redis",
+                    "method": request.method
+                }
+        else:
+            logging.warning(f"⚠️  No console_token found in Redis for user {user_identifier}")
+            logging.warning(f"🔍 Checked Redis key: {redis_key}")
+            
+            # Check if the key exists with any variation
+            all_keys = redis_client.keys("user_console_token:*")
+            logging.info(f"🔍 Available console_token keys in Redis: {all_keys}")
+            
+            # Also check console_token by account_id
+            account_id = get_account_id_by_email(user_identifier)
+            if account_id:
+                console_token_by_account = redis_client.get(f"console_token:{account_id}")
+                if console_token_by_account:
+                    logging.info(f"✅ Found console_token by account_id {account_id}: {console_token_by_account[:30]}...")
+                    
+                    # Use the console_token found by account_id
+                    logout_success = call_dify_logout(console_token_by_account)
+                    logging.info(f"🎯 Dify logout result: {'SUCCESS' if logout_success else 'FAILED'}")
+                    
+                    if logout_success:
+                        # Clean up tokens
+                        redis_client.delete(f"console_token:{account_id}")
+                        redis_client.delete(f"user_console_token:{user_identifier.lower()}")
+                        
+                        return {
+                            "status": "success",
+                            "message": f"User {user_identifier} logged out successfully using account-based console_token",
+                            "user": user_identifier,
+                            "account_id": account_id,
+                            "token_source": "console_token_by_account_id",
+                            "method": request.method
+                        }
+            
+            # Fallback: Try the old method with Redis tokens
+            logging.info(f"🔄 Falling back to Redis token lookup for user: {user_identifier}")
+    try:
         # Parse the webhook payload
         payload_data = await request.json()
         logging.info(f"🔔 Received Casdoor webhook: {payload_data}")
@@ -296,7 +438,6 @@ async def handle_casdoor_webhook(request: Request):
         
         # Extract user identifier
         user_identifier = extract_user_identifier(payload)
-        logging.warning(f"👤 Extracted user identifier: {user_identifier}")
 
         # Look for console_token in Redis (stored during login)
         console_token = redis_client.get(f"user_console_token:{user_identifier.lower()}")
