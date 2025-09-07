@@ -407,15 +407,66 @@ async def handle_casdoor_webhook(request: Request):
                 
                 if not account_id:
                     logging.warning(f"❌ No account found in database for user: {user_identifier}")
-                    return {
-                        "status": "warning", 
-                        "message": "No console_token found and no active session found for user",
-                        "user": user_identifier,
-                        "token_source": "none",
-                        "method": request.method
-                    }
                     
-                logging.info(f"✅ Found account ID via direct lookup: {account_id}")
+                    # Last resort: try to find any refresh token that might belong to this user
+                    logging.info(f"🔄 Last resort: searching all refresh tokens for user {user_identifier}")
+                    all_refresh_keys = redis_client.keys("refresh_token:*")
+                    logging.info(f"🔍 Found {len(all_refresh_keys)} total refresh tokens to check")
+                    
+                    # Check each refresh token to see if it maps to our user
+                    for refresh_key in all_refresh_keys:
+                        try:
+                            refresh_token = refresh_key.split(":")[-1]  # Extract token from key
+                            potential_account_id = redis_client.get(refresh_key)
+                            
+                            if potential_account_id:
+                                # Check if this account belongs to our user
+                                logging.info(f"🔍 Checking refresh token {refresh_token[:20]}... -> account {potential_account_id}")
+                                # Get the account from database to check email
+                                try:
+                                    from sqlalchemy import create_engine
+                                    from sqlalchemy.ext.automap import automap_base
+                                    from sqlalchemy.orm import sessionmaker
+                                    from .services import DATABASE_URL
+                                    
+                                    engine = create_engine(DATABASE_URL)
+                                    Base = automap_base()
+                                    Base.prepare(engine, reflect=True)
+                                    Session = sessionmaker(bind=engine)
+                                    session = Session()
+                                    
+                                    if "accounts" in Base.classes.keys():
+                                        Account = Base.classes.accounts
+                                        account = session.query(Account).filter_by(id=potential_account_id).first()
+                                        session.close()
+                                        
+                                        if account and hasattr(account, 'email') and account.email:
+                                            if account.email.lower() == user_identifier.lower():
+                                                logging.info(f"✅ Found matching account via refresh token scan: {potential_account_id}")
+                                                account_id = potential_account_id
+                                                tokens = {
+                                                    'refresh_token': refresh_token,
+                                                    'account_id': account_id
+                                                }
+                                                break
+                                except Exception as e:
+                                    logging.warning(f"⚠️  Error checking account {potential_account_id}: {e}")
+                                    continue
+                        except Exception as e:
+                            logging.warning(f"⚠️  Error processing refresh token {refresh_key}: {e}")
+                            continue
+                    
+                    if not account_id:
+                        return {
+                            "status": "warning", 
+                            "message": "No console_token found and no account found for user (tried all methods)",
+                            "user": user_identifier,
+                            "token_source": "none",
+                            "method": request.method,
+                            "searched_refresh_tokens": len(all_refresh_keys)
+                        }
+                    
+                logging.info(f"✅ Found account ID: {account_id}")
             else:
                 logging.info(f"✅ Found tokens in Redis for user {user_identifier}: {list(tokens.keys())}")
                 account_id = tokens.get('account_id')
@@ -437,14 +488,11 @@ async def handle_casdoor_webhook(request: Request):
                 
                 if logout_success:
                     # Clean up tokens from Redis (only if we had tokens)
-                    if tokens:
+                    if tokens and tokens.get('refresh_token'):
                         refresh_token = tokens.get('refresh_token')
-                        if refresh_token:
-                            logging.info(f"🧹 Cleaning up tokens for account {account_id}")
-                            cleanup_user_tokens(account_id, refresh_token)
-                            logging.info(f"✅ Token cleanup completed")
-                        else:
-                            logging.info(f"ℹ️  No refresh token to clean up")
+                        logging.info(f"🧹 Cleaning up tokens for account {account_id}")
+                        cleanup_user_tokens(account_id, refresh_token)
+                        logging.info(f"✅ Token cleanup completed")
                     else:
                         logging.info(f"ℹ️  No session tokens to clean up (direct logout)")
                     
@@ -683,11 +731,15 @@ def debug_user_redis_data(email: str):
 
 
 @router.post("/webhook/test-logout", summary="Test logout functionality")
-def test_logout_endpoint():
-    """Simple test endpoint for webhook functionality."""
+@router.get("/webhook/force-logout/{email}", summary="Force logout a specific user")
+def test_logout_endpoint(email: str = None):
+    """
+    Test endpoint for webhook functionality and force logout.
+    If email is provided, it will attempt to force logout that user.
+    """
     is_domain_valid, constructed_url = validate_dify_domain()
     
-    return {
+    result = {
         "status": "healthy",
         "message": "Webhook test endpoint is working",
         "dify_domain": DIFY_DOMAIN,
@@ -696,3 +748,69 @@ def test_logout_endpoint():
         "redis_connected": test_redis_connection(),
         "timestamp": time.time()
     }
+    
+    if email:
+        logging.info(f"🧪 Testing force logout for email: {email}")
+        
+        # Try to find account_id for this user
+        account_id = get_account_id_by_email(email)
+        if account_id:
+            logging.info(f"✅ Found account_id: {account_id}")
+            
+            try:
+                # Import here to avoid circular imports
+                from .services import generate_dify_access_token
+                
+                # Generate a short-lived access token for logout
+                access_token = generate_dify_access_token(account_id, expire_minutes=5)
+                logging.info(f"✅ Generated test access token: {access_token[:30]}...")
+                
+                # Call Dify logout endpoint
+                logout_success = call_dify_logout(access_token)
+                
+                result.update({
+                    "force_logout_attempted": True,
+                    "user_email": email,
+                    "account_id": account_id,
+                    "logout_success": logout_success,
+                    "access_token_generated": True,
+                    "access_token_preview": access_token[:30] + "..." if access_token else None
+                })
+                
+                if logout_success:
+                    result["message"] = f"Force logout successful for {email}"
+                    # Also clean up any existing tokens
+                    redis_client.delete(f"user_console_token:{email.lower()}")
+                    redis_client.delete(f"console_token:{account_id}")
+                    
+                    # Find and clean up refresh tokens
+                    all_refresh_keys = redis_client.keys("refresh_token:*")
+                    for refresh_key in all_refresh_keys:
+                        stored_account_id = redis_client.get(refresh_key)
+                        if stored_account_id == account_id:
+                            refresh_token = refresh_key.split(":")[-1]
+                            cleanup_user_tokens(account_id, refresh_token)
+                            logging.info(f"🧹 Cleaned up refresh token for account {account_id}")
+                            break
+                    
+                else:
+                    result["message"] = f"Force logout failed for {email}"
+                    
+            except Exception as e:
+                result.update({
+                    "force_logout_attempted": True,
+                    "user_email": email,
+                    "account_id": account_id,
+                    "error": str(e),
+                    "logout_success": False
+                })
+        else:
+            result.update({
+                "force_logout_attempted": True,
+                "user_email": email,
+                "account_id": None,
+                "error": "No account found for this email",
+                "logout_success": False
+            })
+    
+    return result
