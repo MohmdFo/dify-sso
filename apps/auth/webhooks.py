@@ -250,6 +250,9 @@ async def handle_casdoor_webhook(request: Request):
     This endpoint receives webhook events from Casdoor, particularly logout events,
     and synchronizes the logout with Dify by calling Dify's logout API.
     
+    The webhook will look for the console_token in the user's cookies (if available)
+    and use it to call Dify's logout endpoint with the exact same token.
+    
     Expected webhook payload format from Casdoor:
     {
         "id": 9078,
@@ -295,80 +298,131 @@ async def handle_casdoor_webhook(request: Request):
         user_identifier = extract_user_identifier(payload)
         logging.warning(f"👤 Extracted user identifier: {user_identifier}")
 
-        # Get user tokens from Redis
-        logging.info(f"🔍 Looking up tokens for user: {user_identifier}")
-        tokens = get_user_tokens_from_redis(user_identifier)
+        # Extract console_token from cookies
+        console_token = request.cookies.get('console_token')
         
-        account_id = None
-        
-        if not tokens:
-            logging.warning(f"⚠️  No tokens found for user {user_identifier}")
-            # Even if no tokens found, we can still try to logout if we have the user email
-            logging.info(f"🔍 Trying direct account lookup for user: {user_identifier}")
-            account_id = get_account_id_by_email(user_identifier)
+        if console_token:
+            logging.info(f"✅ Found console_token in cookies: {console_token[:30]}...")
             
-            if not account_id:
-                logging.warning(f"❌ No account found in database for user: {user_identifier}")
-                return {"status": "warning", "message": "No active session found for user"}
-                
-            logging.info(f"✅ Found account ID via direct lookup: {account_id}")
-        else:
-            logging.info(f"✅ Found tokens for user {user_identifier}: {list(tokens.keys())}")
-            account_id = tokens.get('account_id')
-        
-        # Generate access token for logout (whether we found tokens or not)
-        if account_id:
-            logging.info(f"🎫 Generating temporary access token for account: {account_id}")
-            # Import here to avoid circular imports
-            from .services import generate_dify_access_token
-            
-            # Generate a short-lived access token just for the logout call
-            access_token = generate_dify_access_token(account_id, expire_minutes=5)
-            logging.info(f"✅ Generated access token: {access_token[:30]}...")
-            
-            # Call Dify logout endpoint
-            logging.info(f"📞 Calling Dify logout API for user {user_identifier}")
-            logout_success = call_dify_logout(access_token)
+            # Call Dify logout endpoint directly with the console_token
+            logging.info(f"� Calling Dify logout API with console_token for user {user_identifier}")
+            logout_success = call_dify_logout(console_token)
             logging.info(f"🎯 Dify logout result: {'SUCCESS' if logout_success else 'FAILED'}")
             
             if logout_success:
-                # Clean up tokens from Redis (only if we had tokens)
+                # Optional: Clean up any Redis tokens if they exist
+                logging.info(f"🧹 Checking for tokens to clean up for user {user_identifier}")
+                tokens = get_user_tokens_from_redis(user_identifier)
                 if tokens:
                     refresh_token = tokens.get('refresh_token')
-                    if refresh_token:
-                        logging.info(f"🧹 Cleaning up tokens for account {account_id}")
+                    account_id = tokens.get('account_id')
+                    if refresh_token and account_id:
+                        logging.info(f"🧹 Cleaning up Redis tokens for account {account_id}")
                         cleanup_user_tokens(account_id, refresh_token)
                         logging.info(f"✅ Token cleanup completed")
-                    else:
-                        logging.info(f"ℹ️  No refresh token to clean up")
                 else:
-                    logging.info(f"ℹ️  No session tokens to clean up (direct logout)")
+                    logging.info(f"ℹ️  No Redis tokens to clean up")
                 
-                session_status = "active session" if tokens else "no active session"
-                logging.info(f"🎉 Successfully processed logout for user {user_identifier} ({session_status})")
+                logging.info(f"🎉 Successfully logged out user {user_identifier} from Dify using console_token")
                 return {
                     "status": "success",
-                    "message": f"User {user_identifier} logged out successfully from Dify ({session_status})",
+                    "message": f"User {user_identifier} logged out successfully from Dify using console_token",
                     "user": user_identifier,
-                    "account_id": account_id,
-                    "had_session": bool(tokens)
+                    "token_source": "console_token_from_cookies"
                 }
             else:
-                session_status = "with session" if tokens else "without session"
-                logging.error(f"❌ Failed to logout user {user_identifier} from Dify ({session_status})")
+                logging.error(f"❌ Failed to logout user {user_identifier} from Dify using console_token")
                 return {
                     "status": "error",
-                    "message": f"Failed to logout from Dify ({session_status})",
+                    "message": f"Failed to logout from Dify using console_token",
                     "user": user_identifier,
-                    "account_id": account_id
+                    "token_source": "console_token_from_cookies"
                 }
         else:
-            logging.error(f"❌ No account_id found for user {user_identifier}")
-            return {
-                "status": "error",
-                "message": "User account not found",
-                "user": user_identifier
-            }
+            logging.warning(f"⚠️  No console_token found in cookies for user {user_identifier}")
+            
+            # Fallback: Try the old method with Redis tokens
+            logging.info(f"🔄 Falling back to Redis token lookup for user: {user_identifier}")
+            tokens = get_user_tokens_from_redis(user_identifier)
+            
+            account_id = None
+            
+            if not tokens:
+                logging.warning(f"⚠️  No tokens found in Redis for user {user_identifier}")
+                # Try direct account lookup
+                logging.info(f"🔍 Trying direct account lookup for user: {user_identifier}")
+                account_id = get_account_id_by_email(user_identifier)
+                
+                if not account_id:
+                    logging.warning(f"❌ No account found in database for user: {user_identifier}")
+                    return {
+                        "status": "warning", 
+                        "message": "No console_token in cookies and no active session found for user",
+                        "user": user_identifier,
+                        "token_source": "none"
+                    }
+                    
+                logging.info(f"✅ Found account ID via direct lookup: {account_id}")
+            else:
+                logging.info(f"✅ Found tokens in Redis for user {user_identifier}: {list(tokens.keys())}")
+                account_id = tokens.get('account_id')
+            
+            # Generate access token for logout as fallback
+            if account_id:
+                logging.info(f"🎫 Generating temporary access token for account: {account_id}")
+                # Import here to avoid circular imports
+                from .services import generate_dify_access_token
+                
+                # Generate a short-lived access token just for the logout call
+                access_token = generate_dify_access_token(account_id, expire_minutes=5)
+                logging.info(f"✅ Generated fallback access token: {access_token[:30]}...")
+                
+                # Call Dify logout endpoint
+                logging.info(f"📞 Calling Dify logout API with generated token for user {user_identifier}")
+                logout_success = call_dify_logout(access_token)
+                logging.info(f"🎯 Dify logout result: {'SUCCESS' if logout_success else 'FAILED'}")
+                
+                if logout_success:
+                    # Clean up tokens from Redis (only if we had tokens)
+                    if tokens:
+                        refresh_token = tokens.get('refresh_token')
+                        if refresh_token:
+                            logging.info(f"🧹 Cleaning up tokens for account {account_id}")
+                            cleanup_user_tokens(account_id, refresh_token)
+                            logging.info(f"✅ Token cleanup completed")
+                        else:
+                            logging.info(f"ℹ️  No refresh token to clean up")
+                    else:
+                        logging.info(f"ℹ️  No session tokens to clean up (direct logout)")
+                    
+                    session_status = "active session" if tokens else "no active session"
+                    logging.info(f"🎉 Successfully processed fallback logout for user {user_identifier} ({session_status})")
+                    return {
+                        "status": "success",
+                        "message": f"User {user_identifier} logged out successfully from Dify using fallback token ({session_status})",
+                        "user": user_identifier,
+                        "account_id": account_id,
+                        "had_session": bool(tokens),
+                        "token_source": "generated_fallback"
+                    }
+                else:
+                    session_status = "with session" if tokens else "without session"
+                    logging.error(f"❌ Failed to logout user {user_identifier} from Dify ({session_status})")
+                    return {
+                        "status": "error",
+                        "message": f"Failed to logout from Dify ({session_status})",
+                        "user": user_identifier,
+                        "account_id": account_id,
+                        "token_source": "generated_fallback"
+                    }
+            else:
+                logging.error(f"❌ No account_id found for user {user_identifier}")
+                return {
+                    "status": "error",
+                    "message": "User account not found",
+                    "user": user_identifier,
+                    "token_source": "none"
+                }
             
     except HTTPException:
         # Re-raise HTTP exceptions
@@ -442,13 +496,113 @@ async def test_logout(request: Request):
     """
     Test endpoint to manually trigger a logout flow.
     
-    Expected payload:
+    This endpoint will:
+    1. First check for console_token in cookies
+    2. If found, use it directly for logout
+    3. If not found, fall back to the old method (payload-based)
+    
+    Expected payload (only needed if no console_token in cookies):
     {
         "user": "test@example.com",
         "account_id": "some-account-id"  // optional
     }
     """
     try:
+        import time
+        
+        # Check for console_token in cookies first
+        console_token = request.cookies.get('console_token')
+        
+        if console_token:
+            logging.info(f"🍪 Found console_token in cookies: {console_token[:30]}...")
+            
+            # Call Dify logout endpoint directly
+            logging.info(f"📞 Calling Dify logout API with console_token from cookies")
+            logout_success = call_dify_logout(console_token)
+            logging.info(f"🎯 Dify logout result: {'SUCCESS' if logout_success else 'FAILED'}")
+            
+            result = {
+                "status": "success" if logout_success else "error",
+                "message": f"Test logout {'succeeded' if logout_success else 'failed'} using console_token from cookies",
+                "token_source": "console_token_from_cookies",
+                "token_preview": console_token[:30] + "...",
+                "timestamp": time.time()
+            }
+            
+            return result
+        
+        # Fallback: Use payload method
+        logging.info(f"⚠️  No console_token in cookies, falling back to payload-based logout")
+        
+        payload_data = await request.json()
+        logging.info(f"🧪 Test logout request: {payload_data}")
+        
+        user_identifier = payload_data.get("user")
+        if not user_identifier:
+            return {"status": "error", "error": "Missing 'user' field in payload"}
+        
+        # Create a mock payload for testing
+        mock_payload = CasdoorWebhookPayload(
+            id=9999,
+            owner="test",
+            name="test-logout",
+            createdTime="2023-01-01T00:00:00+00:00",
+            organization="test",
+            clientIp="127.0.0.1",
+            user=user_identifier,
+            method="POST",
+            requestUri="/api/logout",
+            action="logout",
+            isTriggered=True,
+            object="test-object",
+            extendedUser={
+                "email": user_identifier,
+                "name": user_identifier.split("@")[0] if "@" in user_identifier else user_identifier
+            }
+        )
+        
+        # Extract user identifier
+        extracted_user = extract_user_identifier(mock_payload)
+        logging.info(f"👤 Extracted user identifier: {extracted_user}")
+        
+        # Get user tokens from Redis
+        tokens = get_user_tokens_from_redis(extracted_user)
+        account_id = payload_data.get("account_id") or (tokens.get('account_id') if tokens else None)
+        
+        if not account_id and not tokens:
+            # Try direct lookup
+            account_id = get_account_id_by_email(extracted_user)
+        
+        if not account_id:
+            return {
+                "status": "error", 
+                "error": f"No account found for {extracted_user}",
+                "token_source": "payload_fallback"
+            }
+        
+        # Generate access token
+        from .services import generate_dify_access_token
+        access_token = generate_dify_access_token(account_id, expire_minutes=5)
+        
+        # Test logout
+        logout_success = call_dify_logout(access_token)
+        
+        result = {
+            "status": "success" if logout_success else "error",
+            "message": f"Test logout {'succeeded' if logout_success else 'failed'} using generated token",
+            "user": extracted_user,
+            "account_id": account_id,
+            "token_source": "generated_fallback",
+            "generated_token_preview": access_token[:30] + "...",
+            "had_redis_session": bool(tokens),
+            "timestamp": time.time()
+        }
+        
+        return result
+        
+    except Exception as e:
+        logging.exception(f"Error in test logout: {e}")
+        return {"status": "error", "error": str(e), "timestamp": time.time()}
         data = await request.json()
         user_identifier = data.get('user')
         account_id = data.get('account_id')
@@ -497,6 +651,57 @@ async def test_logout(request: Request):
     except Exception as e:
         logging.exception(f"Error in test logout: {e}")
         raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.get("/webhook/test-cookie-logout", summary="Test logout using console_token from cookies")
+async def test_cookie_logout(request: Request):
+    """
+    Test endpoint to verify logout using console_token from cookies.
+    
+    This endpoint simulates the exact flow that happens when Casdoor webhook
+    is called with the user's browser cookies containing console_token.
+    
+    To test this:
+    1. Make sure you're logged into Dify (have console_token cookie)
+    2. Call this endpoint from the browser or with cookies
+    """
+    try:
+        import time
+        
+        # Extract console_token from cookies
+        console_token = request.cookies.get('console_token')
+        refresh_token_cookie = request.cookies.get('refresh_token')
+        
+        if not console_token:
+            return {
+                "status": "error",
+                "message": "No console_token found in cookies. Make sure you're logged into Dify first.",
+                "cookies_found": list(request.cookies.keys()),
+                "timestamp": time.time()
+            }
+        
+        logging.info(f"🍪 Testing logout with console_token: {console_token[:30]}...")
+        
+        # Call Dify logout endpoint directly with the console_token
+        logout_success = call_dify_logout(console_token)
+        
+        result = {
+            "status": "success" if logout_success else "error",
+            "message": f"Cookie-based logout {'succeeded' if logout_success else 'failed'}",
+            "console_token_preview": console_token[:30] + "...",
+            "has_refresh_token_cookie": bool(refresh_token_cookie),
+            "refresh_token_preview": refresh_token_cookie[:20] + "..." if refresh_token_cookie else None,
+            "cookies_found": list(request.cookies.keys()),
+            "logout_success": logout_success,
+            "timestamp": time.time()
+        }
+        
+        logging.info(f"🧪 Cookie logout test result: {result}")
+        return result
+        
+    except Exception as e:
+        logging.exception(f"Error in cookie logout test: {e}")
+        return {"status": "error", "error": str(e), "timestamp": time.time()}
 
 
 @router.get("/webhook/debug/environment", summary="Debug environment configuration")
