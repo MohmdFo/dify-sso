@@ -14,165 +14,13 @@ from .services import (
     parse_jwt_token,
     process_dify_login,
 )
+from .webhooks import router as webhook_router
 
 
 # Load environment variables from .env file
 load_dotenv()
 
 router = APIRouter()
-
-
-@router.get("/check-and-login", summary="Check user status and handle login with cleanup")
-def check_and_login(username: str, request: Request):
-    """
-    Check user's last status in Casdoor and handle cleanup if needed before login.
-    
-    This endpoint:
-    1. Checks the user's last status in Casdoor
-    2. If the last status was 'logout', returns HTML to clear Dify domain cookies/localStorage
-    3. Then redirects to the login flow
-    
-    :param username: The username to check in Casdoor
-    :param request: The FastAPI Request object
-    :return: HTML response for cleanup or redirect to login
-    """
-    try:
-        # Check user status in Casdoor
-        casdoor_status_url = f"https://casdoor-sidecar.ai-lab.ir/api/v1/users/status?username={username}"
-        response = requests.get(casdoor_status_url)
-        
-        if response.status_code != 200:
-            logging.error(f"Failed to check user status: {response.status_code} - {response.text}")
-            # If we can't check status, proceed with normal login
-            redirect_uri = request.url_for("callback")
-            url = get_casdoor_login_url(redirect_uri)
-            return RedirectResponse(url=url, status_code=302)
-        
-        status_data = response.json()
-        last_status = status_data.get("status", {}).get("status")
-        
-        logging.info(f"User {username} last status: {last_status}")
-        
-        # If last status was logout, return HTML to clear cookies and localStorage
-        if last_status == "logout":
-            dify_domain = os.getenv("DIFY_DOMAIN", "http://localhost")
-            # Extract domain without protocol
-            if "://" in dify_domain:
-                dify_domain_clean = dify_domain.split("://")[1]
-            else:
-                dify_domain_clean = dify_domain
-            
-            redirect_uri = request.url_for("callback")
-            login_url = get_casdoor_login_url(redirect_uri)
-            
-            cleanup_html = f"""
-            <!DOCTYPE html>
-            <html>
-            <head>
-                <title>Preparing Login...</title>
-                <meta charset="utf-8">
-                <style>
-                    body {{
-                        font-family: Arial, sans-serif;
-                        display: flex;
-                        justify-content: center;
-                        align-items: center;
-                        height: 100vh;
-                        margin: 0;
-                        background-color: #f5f5f5;
-                    }}
-                    .loading-container {{
-                        text-align: center;
-                        background: white;
-                        padding: 2rem;
-                        border-radius: 8px;
-                        box-shadow: 0 2px 10px rgba(0,0,0,0.1);
-                    }}
-                    .spinner {{
-                        border: 4px solid #f3f3f3;
-                        border-top: 4px solid #3498db;
-                        border-radius: 50%;
-                        width: 40px;
-                        height: 40px;
-                        animation: spin 1s linear infinite;
-                        margin: 0 auto 1rem;
-                    }}
-                    @keyframes spin {{
-                        0% {{ transform: rotate(0deg); }}
-                        100% {{ transform: rotate(360deg); }}
-                    }}
-                </style>
-            </head>
-            <body>
-                <div class="loading-container">
-                    <div class="spinner"></div>
-                    <h3>Preparing your login...</h3>
-                    <p>Cleaning up previous session data</p>
-                </div>
-                
-                <script>
-                    console.log('Clearing cookies and localStorage for Dify domain');
-                    
-                    // Clear all cookies for the current domain
-                    document.cookie.split(";").forEach(function(c) {{ 
-                        document.cookie = c.replace(/^ +/, "").replace(/=.*/, "=;expires=" + new Date().toUTCString() + ";path=/"); 
-                    }});
-                    
-                    // Clear localStorage
-                    try {{
-                        localStorage.clear();
-                        console.log('localStorage cleared');
-                    }} catch(e) {{
-                        console.log('Could not clear localStorage:', e);
-                    }}
-                    
-                    // Clear sessionStorage
-                    try {{
-                        sessionStorage.clear();
-                        console.log('sessionStorage cleared');
-                    }} catch(e) {{
-                        console.log('Could not clear sessionStorage:', e);
-                    }}
-                    
-                    // Try to clear cookies for Dify domain specifically
-                    var difyDomain = '{dify_domain_clean}';
-                    var cookiesToClear = ['console_token', 'session', 'auth', 'user', 'token'];
-                    
-                    cookiesToClear.forEach(function(cookieName) {{
-                        // Clear for current domain
-                        document.cookie = cookieName + "=;expires=Thu, 01 Jan 1970 00:00:00 GMT;path=/";
-                        document.cookie = cookieName + "=;expires=Thu, 01 Jan 1970 00:00:00 GMT;path=/;domain=" + window.location.hostname;
-                        
-                        // Try to clear for Dify domain
-                        document.cookie = cookieName + "=;expires=Thu, 01 Jan 1970 00:00:00 GMT;path=/;domain=" + difyDomain;
-                        document.cookie = cookieName + "=;expires=Thu, 01 Jan 1970 00:00:00 GMT;path=/;domain=." + difyDomain;
-                    }});
-                    
-                    console.log('Cleanup complete, redirecting to login...');
-                    
-                    // Redirect to login after cleanup
-                    setTimeout(function() {{
-                        window.location.href = '{login_url}';
-                    }}, 2000);
-                </script>
-            </body>
-            </html>
-            """
-            
-            return HTMLResponse(content=cleanup_html)
-        
-        else:
-            # If status is not logout, proceed with normal login
-            redirect_uri = request.url_for("callback")
-            url = get_casdoor_login_url(redirect_uri)
-            return RedirectResponse(url=url, status_code=302)
-            
-    except Exception as e:
-        logging.error(f"Error checking user status: {str(e)}")
-        # If there's any error, proceed with normal login
-        redirect_uri = request.url_for("callback")
-        url = get_casdoor_login_url(redirect_uri)
-        return RedirectResponse(url=url, status_code=302)
 
 
 @router.get("/login", summary="Initiate Casdoor login")
@@ -352,3 +200,7 @@ def auth_status_protected(request: Request):
     
     logging.info(f"Protected auth status check: {response_data}")
     return response_data
+
+
+# Include webhook routes
+router.include_router(webhook_router, tags=["Webhooks"])

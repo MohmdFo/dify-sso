@@ -1,60 +1,44 @@
-# Check and Login Endpoint Documentation
+# Smart Login with Casdoor Status Check
 
 ## Overview
 
-The `/check-and-login` endpoint provides a smart login flow that checks a user's last status in Casdoor and handles cleanup if the user was previously logged out before initiating a new login.
+The login flow now includes automatic status checking and cleanup when users return from Casdoor authentication. The system checks if the user's last status in Casdoor was "logout" and performs cleanup before completing the login.
 
-## Endpoint
+## How It Works
 
-```
-GET /auth/check-and-login?username={username}
-```
-
-## Parameters
-
-- `username` (string, required): The email/username to check in Casdoor (URL encoded)
+The smart cleanup logic is integrated into the existing `/auth/callback` endpoint that handles Casdoor OAuth callbacks.
 
 ## Flow
 
-1. **Status Check**: The endpoint calls the Casdoor API to check the user's last status:
-   ```
-   GET https://casdoor-sidecar.ai-lab.ir/api/v1/users/status?username={username}
-   ```
-
-2. **Conditional Cleanup**: If the last status was "logout":
+1. **Normal Login**: User clicks login and goes through normal Casdoor OAuth flow
+2. **Callback Processing**: When Casdoor redirects back to `/auth/callback`:
+   - The system extracts user information from the JWT token
+   - Calls Casdoor API to check the user's last status: 
+     ```
+     GET https://casdoor-sidecar.ai-lab.ir/api/v1/users/status?username={email}
+     ```
+3. **Conditional Cleanup**: If the last status was "logout":
    - Returns an HTML page that clears all cookies and localStorage for the Dify domain
    - Shows a loading screen with cleanup progress
-   - Automatically redirects to the Casdoor login page after 2 seconds
+   - Automatically redirects to Dify with proper authentication tokens after 2 seconds
+4. **Normal Flow**: If the status is not "logout" (or if status check fails):
+   - Proceeds directly with normal token processing and Dify redirect
 
-3. **Normal Login**: If the status is not "logout" (or if status check fails):
-   - Directly redirects to the Casdoor login flow
-
-## Usage Examples
-
-### Basic Usage
-```
-GET /auth/check-and-login?username=user@example.com
-```
-
-### URL Encoded Username
-```
-GET /auth/check-and-login?username=kaviani.masoud29%40gmail.com
-```
-
-## Response Types
+## User Experience
 
 ### Case 1: User's last status was "logout"
-- **Response**: HTML page with JavaScript that:
-  - Clears all cookies for current domain and Dify domain
-  - Clears localStorage and sessionStorage
-  - Shows loading animation
-  - Redirects to Casdoor login after cleanup
+- After successful Casdoor authentication, user sees a cleanup page
+- Page shows: "Preparing your login... Cleaning up previous session data for {email}"
+- Loading animation indicates progress
+- Automatic redirect to Dify with fresh session after cleanup
 
-### Case 2: User's last status was "login" or other
-- **Response**: HTTP 302 redirect to Casdoor login URL
+### Case 2: User's last status was "login" or other  
+- Normal, immediate redirect to Dify after Casdoor authentication
+- No cleanup page shown
 
 ### Case 3: Status check fails
-- **Response**: HTTP 302 redirect to Casdoor login URL (fallback behavior)
+- Falls back to normal login flow (no cleanup page)
+- Ensures the login process always works even if Casdoor status API is unavailable
 
 ## JavaScript Cleanup Actions
 
@@ -70,36 +54,34 @@ When cleanup is needed, the HTML page performs:
    - Clears `sessionStorage`
 
 3. **User Experience**:
-   - Shows a professional loading screen
+   - Shows professional loading screen with user's email
    - Provides feedback about cleanup progress
-   - Automatically redirects after completion
+   - Automatically redirects to Dify with proper tokens after completion
+
+## Implementation Details
+
+The status check logic is built into the existing OAuth callback flow:
+
+- **User Identification**: Uses `email`, `name`, or `preferred_username` from JWT token
+- **Status API**: Calls Casdoor's status API with the extracted username
+- **Error Handling**: Falls back to normal flow if status check fails
+- **Token Integration**: Cleanup page redirects with proper authentication tokens
 
 ## Environment Variables
 
-The endpoint uses:
-- `DIFY_DOMAIN`: Used to determine which domain's cookies to clear
+- `DIFY_DOMAIN`: Used to determine which domain's cookies to clear and where to redirect
 
-## Error Handling
+## No Code Changes Required for Frontend
 
-- If Casdoor API is unreachable: Falls back to normal login flow
-- If API returns error: Falls back to normal login flow
-- If any exception occurs: Falls back to normal login flow
+The smart cleanup works automatically with existing login flows:
+- Users still click regular login buttons
+- No changes needed to existing login links or forms
+- Cleanup happens transparently when needed
 
-## Integration
+## Benefits
 
-To use this endpoint instead of the regular login:
-
-```html
-<!-- Replace regular login links -->
-<a href="/auth/login">Login</a>
-
-<!-- With smart login links -->
-<a href="/auth/check-and-login?username=user@example.com">Login</a>
-```
-
-Or use JavaScript to construct the URL:
-```javascript
-const username = getUsernameFromForm(); // your logic
-const loginUrl = `/auth/check-and-login?username=${encodeURIComponent(username)}`;
-window.location.href = loginUrl;
-```
+1. **Automatic**: No manual intervention required
+2. **Transparent**: Works with existing login flows
+3. **Robust**: Falls back gracefully if status check fails
+4. **User-Friendly**: Clear feedback during cleanup process
+5. **Reliable**: Ensures clean browser state for users who previously logged out
