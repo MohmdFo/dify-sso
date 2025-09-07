@@ -298,11 +298,11 @@ async def handle_casdoor_webhook(request: Request):
         user_identifier = extract_user_identifier(payload)
         logging.warning(f"👤 Extracted user identifier: {user_identifier}")
 
-        # Extract console_token from cookies
-        console_token = request.cookies.get('console_token')
+        # Look for console_token in Redis (stored during login)
+        console_token = redis_client.get(f"user_console_token:{user_identifier.lower()}")
         
         if console_token:
-            logging.info(f"✅ Found console_token in cookies: {console_token[:30]}...")
+            logging.info(f"✅ Found console_token in Redis for user {user_identifier}: {console_token[:30]}...")
             
             # Call Dify logout endpoint directly with the console_token
             logging.info(f"� Calling Dify logout API with console_token for user {user_identifier}")
@@ -328,7 +328,7 @@ async def handle_casdoor_webhook(request: Request):
                     "status": "success",
                     "message": f"User {user_identifier} logged out successfully from Dify using console_token",
                     "user": user_identifier,
-                    "token_source": "console_token_from_cookies"
+                    "token_source": "console_token_from_redis"
                 }
             else:
                 logging.error(f"❌ Failed to logout user {user_identifier} from Dify using console_token")
@@ -336,10 +336,10 @@ async def handle_casdoor_webhook(request: Request):
                     "status": "error",
                     "message": f"Failed to logout from Dify using console_token",
                     "user": user_identifier,
-                    "token_source": "console_token_from_cookies"
+                    "token_source": "console_token_from_redis"
                 }
         else:
-            logging.warning(f"⚠️  No console_token found in cookies for user {user_identifier}")
+            logging.warning(f"⚠️  No console_token found in Redis for user {user_identifier}")
             
             # Fallback: Try the old method with Redis tokens
             logging.info(f"🔄 Falling back to Redis token lookup for user: {user_identifier}")

@@ -599,6 +599,21 @@ def process_dify_login(user_info: dict, redirect_uri: str) -> RedirectResponse:
     )
     refresh_token = generate_dify_refresh_token(account_id)
 
+    # Store console_token in Redis for webhook access
+    # This allows the webhook to retrieve the user's console_token when Casdoor calls it
+    try:
+        logging.info(f"💾 Storing console_token in Redis for account {account_id}")
+        # Store for 1 hour (same as cookie expiration)
+        redis_client.setex(f"console_token:{account_id}", 60 * 60, console_token)
+        
+        # Also store reverse mapping for email-based lookup (webhook uses email)
+        if email:
+            redis_client.setex(f"user_console_token:{email.lower()}", 60 * 60, console_token)
+            logging.info(f"✅ Stored console_token for email: {email.lower()}")
+    except Exception as e:
+        logging.error(f"❌ Failed to store console_token in Redis: {e}")
+        logging.warning("⚠️  Console token not stored in Redis - webhook logout may not work")
+
     redirect_url = (
         f"{redirect_uri}?access_token={console_token}&refresh_token={refresh_token}"
     )
