@@ -215,6 +215,7 @@ def extract_user_identifier(payload: CasdoorWebhookPayload) -> str:
     """
     # Try multiple fields to find user identifier
     extended_user = payload.extendedUser or {}
+    logging.warning(f"Exxtended user: {extended_user}")
     
     # Priority order: email > name > displayName > user field from main payload
     user_identifier = (
