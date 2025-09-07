@@ -431,26 +431,6 @@ async def handle_casdoor_webhook(request: Request):
         logging.exception(f"Unexpected error in webhook handler: {e}")
         raise HTTPException(status_code=500, detail=f"Internal server error: {str(e)}")
 
-
-@router.get("/webhook/test", summary="Test webhook endpoint")
-def test_webhook():
-    """
-    Test endpoint to verify webhook functionality.
-    
-    This endpoint can be used to test if the webhook system is working correctly.
-    """
-    is_domain_valid, constructed_url = validate_dify_domain()
-    
-    return {
-        "status": "healthy",
-        "message": "Webhook endpoint is working",
-        "dify_domain": DIFY_DOMAIN,
-        "dify_logout_url": constructed_url,
-        "domain_valid": is_domain_valid,
-        "redis_connected": test_redis_connection()
-    }
-
-
 def test_redis_connection() -> bool:
     """Test if Redis connection is working."""
     try:
@@ -491,642 +471,172 @@ def validate_dify_domain() -> tuple[bool, str]:
         return False, str(e)
 
 
-@router.post("/webhook/test-logout", summary="Test logout functionality")
-async def test_logout(request: Request):
+@router.get("/webhook/debug/redis", summary="Debug Redis data")
+def debug_redis_data():
     """
-    Test endpoint to manually trigger a logout flow.
+    Debug endpoint to inspect all Redis keys and values.
     
-    This endpoint will:
-    1. First check for console_token in cookies
-    2. If found, use it directly for logout
-    3. If not found, fall back to the old method (payload-based)
-    
-    Expected payload (only needed if no console_token in cookies):
-    {
-        "user": "test@example.com",
-        "account_id": "some-account-id"  // optional
-    }
+    This endpoint helps troubleshoot token storage issues by showing
+    all keys in Redis and their values (truncated for security).
     """
     try:
         import time
-        
-        # Check for console_token in cookies first
-        console_token = request.cookies.get('console_token')
-        
-        if console_token:
-            logging.info(f"🍪 Found console_token in cookies: {console_token[:30]}...")
-            
-            # Call Dify logout endpoint directly
-            logging.info(f"📞 Calling Dify logout API with console_token from cookies")
-            logout_success = call_dify_logout(console_token)
-            logging.info(f"🎯 Dify logout result: {'SUCCESS' if logout_success else 'FAILED'}")
-            
-            result = {
-                "status": "success" if logout_success else "error",
-                "message": f"Test logout {'succeeded' if logout_success else 'failed'} using console_token from cookies",
-                "token_source": "console_token_from_cookies",
-                "token_preview": console_token[:30] + "...",
-                "timestamp": time.time()
-            }
-            
-            return result
-        
-        # Fallback: Use payload method
-        logging.info(f"⚠️  No console_token in cookies, falling back to payload-based logout")
-        
-        payload_data = await request.json()
-        logging.info(f"🧪 Test logout request: {payload_data}")
-        
-        user_identifier = payload_data.get("user")
-        if not user_identifier:
-            return {"status": "error", "error": "Missing 'user' field in payload"}
-        
-        # Create a mock payload for testing
-        mock_payload = CasdoorWebhookPayload(
-            id=9999,
-            owner="test",
-            name="test-logout",
-            createdTime="2023-01-01T00:00:00+00:00",
-            organization="test",
-            clientIp="127.0.0.1",
-            user=user_identifier,
-            method="POST",
-            requestUri="/api/logout",
-            action="logout",
-            isTriggered=True,
-            object="test-object",
-            extendedUser={
-                "email": user_identifier,
-                "name": user_identifier.split("@")[0] if "@" in user_identifier else user_identifier
-            }
-        )
-        
-        # Extract user identifier
-        extracted_user = extract_user_identifier(mock_payload)
-        logging.info(f"👤 Extracted user identifier: {extracted_user}")
-        
-        # Get user tokens from Redis
-        tokens = get_user_tokens_from_redis(extracted_user)
-        account_id = payload_data.get("account_id") or (tokens.get('account_id') if tokens else None)
-        
-        if not account_id and not tokens:
-            # Try direct lookup
-            account_id = get_account_id_by_email(extracted_user)
-        
-        if not account_id:
-            return {
-                "status": "error", 
-                "error": f"No account found for {extracted_user}",
-                "token_source": "payload_fallback"
-            }
-        
-        # Generate access token
-        from .services import generate_dify_access_token
-        access_token = generate_dify_access_token(account_id, expire_minutes=5)
-        
-        # Test logout
-        logout_success = call_dify_logout(access_token)
-        
-        result = {
-            "status": "success" if logout_success else "error",
-            "message": f"Test logout {'succeeded' if logout_success else 'failed'} using generated token",
-            "user": extracted_user,
-            "account_id": account_id,
-            "token_source": "generated_fallback",
-            "generated_token_preview": access_token[:30] + "...",
-            "had_redis_session": bool(tokens),
-            "timestamp": time.time()
-        }
-        
-        return result
-        
-    except Exception as e:
-        logging.exception(f"Error in test logout: {e}")
-        return {"status": "error", "error": str(e), "timestamp": time.time()}
-        data = await request.json()
-        user_identifier = data.get('user')
-        account_id = data.get('account_id')
-        
-        if not user_identifier:
-            raise HTTPException(status_code=400, detail="User identifier required")
-        
-        # If account_id is provided, use it directly
-        if account_id:
-            from .services import generate_dify_access_token
-            access_token = generate_dify_access_token(account_id, expire_minutes=5)
-            logout_success = call_dify_logout(access_token)
-            
-            return {
-                "status": "success" if logout_success else "failed",
-                "message": f"Test logout for user {user_identifier}",
-                "dify_logout_called": logout_success
-            }
-        else:
-            # Try to find tokens in Redis
-            tokens = get_user_tokens_from_redis(user_identifier)
-            if not tokens:
-                return {
-                    "status": "error",
-                    "message": f"No tokens found for user {user_identifier}"
-                }
-            
-            account_id = tokens.get('account_id')
-            if account_id:
-                from .services import generate_dify_access_token
-                access_token = generate_dify_access_token(account_id, expire_minutes=5)
-                logout_success = call_dify_logout(access_token)
-                
-                return {
-                    "status": "success" if logout_success else "failed",
-                    "message": f"Test logout for user {user_identifier}",
-                    "dify_logout_called": logout_success,
-                    "account_id": account_id
-                }
-            else:
-                return {
-                    "status": "error",
-                    "message": "Invalid account_id in tokens"
-                }
-        
-    except Exception as e:
-        logging.exception(f"Error in test logout: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
-
-
-@router.get("/webhook/test-cookie-logout", summary="Test logout using console_token from cookies")
-async def test_cookie_logout(request: Request):
-    """
-    Test endpoint to verify logout using console_token from cookies.
-    
-    This endpoint simulates the exact flow that happens when Casdoor webhook
-    is called with the user's browser cookies containing console_token.
-    
-    To test this:
-    1. Make sure you're logged into Dify (have console_token cookie)
-    2. Call this endpoint from the browser or with cookies
-    """
-    try:
-        import time
-        
-        # Extract console_token from cookies
-        console_token = request.cookies.get('console_token')
-        refresh_token_cookie = request.cookies.get('refresh_token')
-        
-        if not console_token:
-            return {
-                "status": "error",
-                "message": "No console_token found in cookies. Make sure you're logged into Dify first.",
-                "cookies_found": list(request.cookies.keys()),
-                "timestamp": time.time()
-            }
-        
-        logging.info(f"🍪 Testing logout with console_token: {console_token[:30]}...")
-        
-        # Call Dify logout endpoint directly with the console_token
-        logout_success = call_dify_logout(console_token)
-        
-        result = {
-            "status": "success" if logout_success else "error",
-            "message": f"Cookie-based logout {'succeeded' if logout_success else 'failed'}",
-            "console_token_preview": console_token[:30] + "...",
-            "has_refresh_token_cookie": bool(refresh_token_cookie),
-            "refresh_token_preview": refresh_token_cookie[:20] + "..." if refresh_token_cookie else None,
-            "cookies_found": list(request.cookies.keys()),
-            "logout_success": logout_success,
-            "timestamp": time.time()
-        }
-        
-        logging.info(f"🧪 Cookie logout test result: {result}")
-        return result
-        
-    except Exception as e:
-        logging.exception(f"Error in cookie logout test: {e}")
-        return {"status": "error", "error": str(e), "timestamp": time.time()}
-
-
-@router.get("/webhook/debug/environment", summary="Debug environment configuration")
-async def debug_environment():
-    """Debug endpoint to check environment configuration"""
-    try:
         from datetime import datetime
-        is_valid, logout_url = validate_dify_domain()
         
-        env_info = {
-            "DIFY_DOMAIN": DIFY_DOMAIN,
-            "logout_url": logout_url,
-            "url_is_valid": is_valid,
-            "environment": os.environ.get("ENVIRONMENT", "unknown"),
-            "redis_url": redis_client.connection_pool.connection_kwargs.get("host", "unknown"),
-            "timestamp": datetime.utcnow().isoformat()
+        # Get all keys from Redis
+        all_keys = redis_client.keys("*")
+        
+        debug_info = {
+            "timestamp": datetime.utcnow().isoformat(),
+            "redis_connected": test_redis_connection(),
+            "total_keys": len(all_keys),
+            "keys_by_pattern": {
+                "console_token_by_account": [],
+                "user_console_token": [],
+                "account_refresh_token": [],
+                "refresh_token": [],
+                "other_keys": []
+            },
+            "key_details": {}
         }
         
-        logging.info(f"🔍 Environment debug info: {env_info}")
-        return {"status": "success", "data": env_info}
-    
+        # Categorize keys and get their values
+        for key in all_keys:
+            try:
+                value = redis_client.get(key)
+                ttl = redis_client.ttl(key)
+                
+                # Truncate value for security
+                display_value = value[:30] + "..." if value and len(value) > 30 else value
+                
+                key_info = {
+                    "value_preview": display_value,
+                    "value_length": len(value) if value else 0,
+                    "ttl_seconds": ttl if ttl > 0 else "no expiration" if ttl == -1 else "expired"
+                }
+                
+                # Categorize keys
+                if key.startswith("console_token:"):
+                    debug_info["keys_by_pattern"]["console_token_by_account"].append(key)
+                elif key.startswith("user_console_token:"):
+                    debug_info["keys_by_pattern"]["user_console_token"].append(key)
+                elif key.startswith("account_refresh_token:"):
+                    debug_info["keys_by_pattern"]["account_refresh_token"].append(key)
+                elif key.startswith("refresh_token:"):
+                    debug_info["keys_by_pattern"]["refresh_token"].append(key)
+                else:
+                    debug_info["keys_by_pattern"]["other_keys"].append(key)
+                
+                debug_info["key_details"][key] = key_info
+                
+            except Exception as e:
+                debug_info["key_details"][key] = {"error": str(e)}
+        
+        # Add summary statistics
+        debug_info["summary"] = {
+            "console_tokens_by_account": len(debug_info["keys_by_pattern"]["console_token_by_account"]),
+            "console_tokens_by_user": len(debug_info["keys_by_pattern"]["user_console_token"]),
+            "refresh_tokens_by_account": len(debug_info["keys_by_pattern"]["account_refresh_token"]),
+            "refresh_tokens_raw": len(debug_info["keys_by_pattern"]["refresh_token"]),
+            "other_keys": len(debug_info["keys_by_pattern"]["other_keys"])
+        }
+        
+        logging.info(f"🔍 Redis debug info generated: {debug_info['total_keys']} keys found")
+        return {"status": "success", "data": debug_info}
+        
     except Exception as e:
-        error_msg = f"Error getting environment info: {e}"
+        error_msg = f"Error getting Redis debug info: {e}"
         logging.error(error_msg)
         return {"status": "error", "error": error_msg}
 
 
-@router.get("/webhook/debug/test-dify-logout/{email}", summary="Test Dify logout directly")
-async def test_dify_logout(email: str):
-    """Test Dify logout by simulating a browser request"""
+@router.get("/webhook/debug/user/{email}", summary="Debug specific user tokens")
+def debug_user_redis_data(email: str):
+    """
+    Debug endpoint to check Redis data for a specific user.
+    
+    This shows all Redis keys and values related to a specific user email.
+    """
     try:
         import time
+        from datetime import datetime
         
-        logging.info(f"🧪 Testing Dify logout for {email}")
-        
-        # Get account and generate token
-        account_id = get_account_id_by_email(email)
-        if not account_id:
-            return {
-                "status": "error", 
-                "error": f"No account found for {email}"
-            }
-        
-        # Generate access token
-        from .services import generate_dify_access_token
-        access_token = generate_dify_access_token(account_id, expire_minutes=5)
-        
-        # Test Dify logout with different approaches
-        is_valid, logout_url = validate_dify_domain()
-        
-        if not is_valid:
-            return {
-                "status": "error",
-                "error": f"Invalid logout URL: {logout_url}"
-            }
-        
-        import requests
-        
-        # Test 1: Simple GET request (current approach)
-        try:
-            start_time = time.time()
-            response1 = requests.get(
-                logout_url,
-                headers={"Authorization": f"Bearer {access_token}"},
-                timeout=30
-            )
-            duration1 = time.time() - start_time
-            
-            test1_result = {
-                "method": "GET with Bearer token",
-                "status_code": response1.status_code,
-                "duration_ms": int(duration1 * 1000),
-                "headers": dict(response1.headers),
-                "response_text": response1.text[:500] if response1.text else None,
-                "success": response1.status_code in [200, 302, 204]
-            }
-        except Exception as e:
-            test1_result = {
-                "method": "GET with Bearer token",
-                "error": str(e),
-                "success": False
-            }
-        
-        # Test 2: POST request with Bearer token
-        try:
-            start_time = time.time()
-            response2 = requests.post(
-                logout_url,
-                headers={"Authorization": f"Bearer {access_token}"},
-                timeout=30
-            )
-            duration2 = time.time() - start_time
-            
-            test2_result = {
-                "method": "POST with Bearer token",
-                "status_code": response2.status_code,
-                "duration_ms": int(duration2 * 1000),
-                "headers": dict(response2.headers),
-                "response_text": response2.text[:500] if response2.text else None,
-                "success": response2.status_code in [200, 302, 204]
-            }
-        except Exception as e:
-            test2_result = {
-                "method": "POST with Bearer token",
-                "error": str(e),
-                "success": False
-            }
-        
-        # Test 3: GET with browser-like headers and session
-        try:
-            session = requests.Session()
-            session.headers.update({
-                "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8",
-                "Accept-Language": "en-US,en;q=0.5",
-                "Accept-Encoding": "gzip, deflate, br",
-                "Connection": "keep-alive",
-                "Upgrade-Insecure-Requests": "1",
-            })
-            
-            # First try to establish a session by accessing the main page
-            base_url = logout_url.replace("/console/api/logout", "")
-            
-            start_time = time.time()
-            response3 = session.get(
-                logout_url,
-                timeout=30,
-                allow_redirects=True
-            )
-            duration3 = time.time() - start_time
-            
-            test3_result = {
-                "method": "GET with browser session",
-                "status_code": response3.status_code,
-                "duration_ms": int(duration3 * 1000),
-                "headers": dict(response3.headers),
-                "response_text": response3.text[:500] if response3.text else None,
-                "success": response3.status_code in [200, 302, 204],
-                "final_url": response3.url
-            }
-        except Exception as e:
-            test3_result = {
-                "method": "GET with browser session",
-                "error": str(e),
-                "success": False
-            }
-        
-        result = {
-            "status": "success",
+        email_lower = email.lower()
+        debug_info = {
+            "timestamp": datetime.utcnow().isoformat(),
             "email": email,
-            "account_id": account_id,
-            "logout_url": logout_url,
-            "access_token_preview": access_token[:30] + "...",
-            "tests": [test1_result, test2_result, test3_result],
-            "any_success": any([test1_result.get("success"), test2_result.get("success"), test3_result.get("success")]),
-            "timestamp": time.time()
+            "email_normalized": email_lower,
+            "redis_connected": test_redis_connection(),
+            "found_keys": {},
+            "missing_keys": [],
+            "account_lookup": None
         }
         
-        logging.info(f"🧪 Dify logout test completed for {email}: {result}")
-        return result
+        # Keys to check for this user
+        keys_to_check = [
+            f"user_console_token:{email_lower}",
+            f"console_token:{email_lower}",  # Just in case
+        ]
+        
+        # Also try to get account ID and check account-based keys
+        try:
+            from .services import get_account_id_by_email
+            account_id = get_account_id_by_email(email)
+            debug_info["account_lookup"] = account_id
+            
+            if account_id:
+                keys_to_check.extend([
+                    f"console_token:{account_id}",
+                    f"account_refresh_token:{account_id}",
+                ])
+        except Exception as e:
+            debug_info["account_lookup_error"] = str(e)
+        
+        # Check each key
+        for key in keys_to_check:
+            try:
+                value = redis_client.get(key)
+                ttl = redis_client.ttl(key)
+                
+                if value:
+                    debug_info["found_keys"][key] = {
+                        "value_preview": value[:30] + "..." if len(value) > 30 else value,
+                        "value_length": len(value),
+                        "ttl_seconds": ttl if ttl > 0 else "no expiration" if ttl == -1 else "expired"
+                    }
+                else:
+                    debug_info["missing_keys"].append(key)
+            except Exception as e:
+                debug_info["found_keys"][key] = {"error": str(e)}
+        
+        # Also check if there are any keys that contain the user email
+        try:
+            all_keys = redis_client.keys("*")
+            matching_keys = [k for k in all_keys if email_lower in k.lower() or email in k]
+            debug_info["keys_containing_email"] = matching_keys
+        except Exception as e:
+            debug_info["keys_search_error"] = str(e)
+        
+        logging.info(f"🔍 User debug info for {email}: {len(debug_info['found_keys'])} keys found")
+        return {"status": "success", "data": debug_info}
         
     except Exception as e:
-        error_msg = f"Error testing Dify logout: {e}"
+        error_msg = f"Error getting user debug info: {e}"
         logging.error(error_msg)
         return {"status": "error", "error": error_msg}
 
 
-@router.get("/webhook/debug/{email}", summary="Debug user tokens")
-def debug_user_tokens(email: str):
-    """
-    Debug endpoint to check user tokens and database records.
+@router.post("/webhook/test-logout", summary="Test logout functionality")
+def test_logout_endpoint():
+    """Simple test endpoint for webhook functionality."""
+    is_domain_valid, constructed_url = validate_dify_domain()
     
-    This endpoint helps troubleshoot why a user's logout might not be working.
-    """
-    try:
-        debug_info = {
-            "email": email,
-            "timestamp": time.time(),
-        }
-        
-        # Check database for user account
-        logging.info(f"🔍 Debug: Looking up account for {email}")
-        account_id = get_account_id_by_email(email)
-        debug_info["account_found"] = account_id is not None
-        debug_info["account_id"] = account_id
-        
-        if account_id:
-            # Check Redis for tokens
-            refresh_token = redis_client.get(f"account_refresh_token:{account_id}")
-            debug_info["redis_refresh_token_found"] = refresh_token is not None
-            if refresh_token:
-                debug_info["refresh_token_preview"] = refresh_token[:20] + "..."
-            
-            # Check if reverse mapping exists
-            if refresh_token:
-                reverse_mapping = redis_client.get(f"refresh_token:{refresh_token}")
-                debug_info["redis_reverse_mapping"] = reverse_mapping == account_id
-        
-        # Check all Redis keys for debugging
-        all_account_keys = redis_client.keys("account_refresh_token:*")
-        all_refresh_keys = redis_client.keys("refresh_token:*")
-        debug_info["total_account_tokens"] = len(all_account_keys)
-        debug_info["total_refresh_tokens"] = len(all_refresh_keys)
-        
-        # Test token generation
-        if account_id:
-            from .services import generate_dify_access_token
-            try:
-                test_token = generate_dify_access_token(account_id, expire_minutes=5)
-                debug_info["token_generation_works"] = True
-                debug_info["test_token_preview"] = test_token[:30] + "..."
-            except Exception as e:
-                debug_info["token_generation_works"] = False
-                debug_info["token_generation_error"] = str(e)
-        
-        # Test Dify URL construction
-        is_valid, constructed_url = validate_dify_domain()
-        debug_info["dify_url_valid"] = is_valid
-        debug_info["dify_logout_url"] = constructed_url
-        
-        return debug_info
-        
-    except Exception as e:
-        logging.exception(f"Error in debug endpoint: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
-
-
-@router.get("/webhook/debug/redis", summary="Debug Redis tokens")
-def debug_redis_tokens():
-    """
-    Debug endpoint to see all tokens in Redis.
-    
-    This helps understand what tokens are actually stored.
-    """
-    try:
-        # Get all account refresh tokens
-        account_keys = redis_client.keys("account_refresh_token:*")
-        refresh_keys = redis_client.keys("refresh_token:*")
-        
-        account_tokens = {}
-        for key in account_keys:
-            account_id = key.split(":")[-1]
-            token = redis_client.get(key)
-            if token:
-                account_tokens[account_id] = token[:20] + "..."
-        
-        refresh_tokens = {}
-        for key in refresh_keys:
-            token = key.split(":")[-1]
-            account_id = redis_client.get(key)
-            if account_id:
-                refresh_tokens[token[:20] + "..."] = account_id
-        
-        return {
-            "total_account_tokens": len(account_keys),
-            "total_refresh_tokens": len(refresh_keys),
-            "account_tokens": account_tokens,
-            "refresh_tokens": refresh_tokens,
-            "redis_info": {
-                "connected": test_redis_connection(),
-                "keys_pattern_account": "account_refresh_token:*",
-                "keys_pattern_refresh": "refresh_token:*"
-            }
-        }
-        
-    except Exception as e:
-        logging.exception(f"Error in Redis debug endpoint: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
-
-
-@router.post("/webhook/debug/simulate-login", summary="Simulate login token creation")
-async def simulate_login_tokens(request: Request):
-    """
-    Debug endpoint to simulate token creation for testing.
-    
-    Expected payload:
-    {
-        "email": "test@example.com",
-        "account_id": "some-account-id"  // optional, will look up if not provided
+    return {
+        "status": "healthy",
+        "message": "Webhook test endpoint is working",
+        "dify_domain": DIFY_DOMAIN,
+        "dify_logout_url": constructed_url,
+        "domain_valid": is_domain_valid,
+        "redis_connected": test_redis_connection(),
+        "timestamp": time.time()
     }
-    """
-    try:
-        data = await request.json()
-        email = data.get('email')
-        account_id = data.get('account_id')
-        
-        if not email:
-            raise HTTPException(status_code=400, detail="Email is required")
-        
-        # Look up account_id if not provided
-        if not account_id:
-            account_id = get_account_id_by_email(email)
-            if not account_id:
-                raise HTTPException(status_code=404, detail=f"No account found for email: {email}")
-        
-        # Import token generation functions
-        from .services import generate_dify_refresh_token, generate_dify_access_token
-        
-        logging.info(f"🧪 Simulating token creation for account {account_id}")
-        
-        # Generate tokens (same as during login)
-        access_token = generate_dify_access_token(account_id, expire_minutes=60)
-        refresh_token = generate_dify_refresh_token(account_id)
-        
-        # Verify tokens were stored
-        stored_refresh = redis_client.get(f"account_refresh_token:{account_id}")
-        reverse_mapping = redis_client.get(f"refresh_token:{refresh_token}")
-        
-        return {
-            "status": "success",
-            "account_id": account_id,
-            "email": email,
-            "access_token_preview": access_token[:30] + "...",
-            "refresh_token_preview": refresh_token[:20] + "...",
-            "redis_storage": {
-                "account_key_stored": stored_refresh is not None,
-                "reverse_mapping_stored": reverse_mapping is not None,
-                "stored_token_matches": stored_refresh == refresh_token if stored_refresh else False,
-                "reverse_mapping_matches": reverse_mapping == account_id if reverse_mapping else False
-            }
-        }
-        
-    except Exception as e:
-        logging.exception(f"Error in simulate login: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
-
-
-@router.post("/webhook/debug/test-dify-logout", summary="Test direct Dify logout call")
-async def test_dify_logout_direct(request: Request):
-    """
-    Test endpoint to directly call Dify logout API and see the detailed response.
-    
-    Expected payload:
-    {
-        "email": "test@example.com",
-        "include_cookies": false  // optional, tries to include browser cookies
-    }
-    """
-    try:
-        data = await request.json()
-        email = data.get('email')
-        include_cookies = data.get('include_cookies', False)
-        
-        if not email:
-            raise HTTPException(status_code=400, detail="Email is required")
-        
-        # Look up account and generate token
-        account_id = get_account_id_by_email(email)
-        if not account_id:
-            raise HTTPException(status_code=404, detail=f"No account found for email: {email}")
-        
-        from .services import generate_dify_access_token
-        access_token = generate_dify_access_token(account_id, expire_minutes=5)
-        
-        # Construct the correct URL
-        if DIFY_DOMAIN.startswith(("http://", "https://")):
-            dify_logout_url = f"{DIFY_DOMAIN}/console/api/logout"
-        else:
-            dify_logout_url = f"https://{DIFY_DOMAIN}/console/api/logout"
-        
-        # Prepare headers exactly like browser
-        headers = {
-            "Authorization": f"Bearer {access_token}",
-            "Accept": "*/*",
-            "Accept-Encoding": "gzip, deflate, br, zstd", 
-            "Accept-Language": "en-US,en;q=0.9",
-            "Content-Type": "application/json",
-            "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36",
-            "Sec-Ch-Ua": '"Chromium";v="140", "Not=A?Brand";v="24", "Google Chrome";v="140"',
-            "Sec-Ch-Ua-Mobile": "?0",
-            "Sec-Ch-Ua-Platform": '"macOS"',
-            "Sec-Fetch-Dest": "empty",
-            "Sec-Fetch-Mode": "cors", 
-            "Sec-Fetch-Site": "same-origin",
-            "Priority": "u=1, i"
-        }
-        
-        # Add cookies if requested
-        cookies = {}
-        if include_cookies:
-            cookies["console_token"] = access_token
-            cookies["locale"] = "fa-IR"
-        
-        logging.info(f"🧪 Testing direct Dify logout call")
-        logging.info(f"   URL: {dify_logout_url}")
-        logging.info(f"   Token: {access_token[:30]}...")
-        logging.info(f"   Include Cookies: {include_cookies}")
-        
-        try:
-            response = requests.get(
-                dify_logout_url, 
-                headers=headers, 
-                cookies=cookies if cookies else None,
-                timeout=30,
-                allow_redirects=False
-            )
-            
-            response_data = {
-                "status": "completed",
-                "url": dify_logout_url,
-                "method": "GET",
-                "status_code": response.status_code,
-                "headers": dict(response.headers),
-                "cookies_sent": cookies,
-                "response_text": response.text,
-                "response_size": len(response.text),
-                "successful": response.status_code == 200
-            }
-            
-            # Try to parse JSON if possible
-            try:
-                response_data["response_json"] = response.json()
-            except:
-                response_data["response_json"] = None
-                
-            return response_data
-            
-        except requests.exceptions.RequestException as e:
-            return {
-                "status": "error",
-                "url": dify_logout_url,
-                "error": str(e),
-                "error_type": type(e).__name__
-            }
-        
-    except Exception as e:
-        logging.exception(f"Error in direct Dify logout test: {e}")
-        raise HTTPException(status_code=500, detail=str(e))

@@ -605,7 +605,7 @@ def process_dify_login(user_info: dict, redirect_uri: str) -> RedirectResponse:
         logging.info(f"💾 Storing console_token in Redis for account {account_id}")
         # Store for 1 hour (same as cookie expiration)
         redis_client.setex(f"console_token:{account_id}", 60 * 60, console_token)
-        
+
         # Also store reverse mapping for email-based lookup (webhook uses email)
         if email:
             redis_client.setex(f"user_console_token:{email.lower()}", 60 * 60, console_token)
