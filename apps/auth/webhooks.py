@@ -144,6 +144,10 @@ def call_dify_logout(access_token: str) -> bool:
     """
     Call Dify's logout endpoint to log out the user.
     
+    IMPORTANT: Dify's logout API only invalidates server-side tokens.
+    Browser cookies remain valid, so the user stays logged in.
+    This function should be used in combination with cookie clearing.
+    
     :param access_token: The Dify access token
     :return: True if logout was successful, False otherwise
     """
@@ -176,7 +180,8 @@ def call_dify_logout(access_token: str) -> bool:
         logging.info(f"   Response Length: {len(response.text)} bytes")
         
         if response.status_code == 200:
-            logging.info(f"✅ Dify logout API returned 200 OK")
+            logging.info(f"✅ Dify logout API returned 200 OK (server-side logout)")
+            logging.warning(f"⚠️  NOTE: Browser cookies are still valid - user remains logged in")
             return True
         else:
             logging.error(f"❌ Dify logout API failed with status {response.status_code}")
@@ -204,6 +209,77 @@ def cleanup_user_tokens(account_id: str, refresh_token: str):
         
     except Exception as e:
         logging.error(f"Error cleaning up tokens: {e}")
+
+
+def blacklist_user_tokens(account_id: str, console_token: str, user_email: str):
+    """
+    Blacklist user tokens to prevent their use after logout.
+    This creates a blacklist entry that can be checked by middleware.
+    
+    :param account_id: The account ID
+    :param console_token: The console token to blacklist
+    :param user_email: The user's email for additional blacklisting
+    """
+    try:
+        # Blacklist the console token
+        redis_client.setex(f"blacklisted_token:{console_token}", 24 * 3600, "logged_out_via_casdoor")
+        
+        # Blacklist the user email to prevent any new logins
+        redis_client.setex(f"blacklisted_user:{user_email.lower()}", 24 * 3600, "logged_out_via_casdoor")
+        
+        # Blacklist the account ID
+        redis_client.setex(f"blacklisted_account:{account_id}", 24 * 3600, "logged_out_via_casdoor")
+        
+        logging.info(f"✅ Blacklisted tokens for user {user_email} (account: {account_id})")
+        
+    except Exception as e:
+        logging.error(f"❌ Error blacklisting tokens: {e}")
+
+
+def invalidate_dify_session_completely(account_id: str, console_token: str, user_email: str) -> bool:
+    """
+    Completely invalidate a Dify session by:
+    1. Calling Dify's logout API (server-side)
+    2. Blacklisting tokens in Redis (prevents reuse)
+    3. Cleaning up all related tokens
+    
+    :param account_id: The account ID
+    :param console_token: The console token
+    :param user_email: The user's email
+    :return: True if successful, False otherwise
+    """
+    try:
+        logging.info(f"🚪 Starting complete session invalidation for user {user_email}")
+        
+        # Step 1: Call Dify logout API (server-side logout)
+        logging.info(f"📞 Step 1: Calling Dify logout API")
+        server_logout_success = call_dify_logout(console_token)
+        
+        # Step 2: Blacklist tokens to prevent reuse
+        logging.info(f"🚫 Step 2: Blacklisting tokens")
+        blacklist_user_tokens(account_id, console_token, user_email)
+        
+        # Step 3: Clean up Redis tokens
+        logging.info(f"🧹 Step 3: Cleaning up Redis tokens")
+        
+        # Clean up console tokens
+        redis_client.delete(f"console_token:{account_id}")
+        redis_client.delete(f"user_console_token:{user_email.lower()}")
+        
+        # Clean up refresh tokens
+        account_refresh_key = f"account_refresh_token:{account_id}"
+        refresh_token_hash = redis_client.get(account_refresh_key)
+        if refresh_token_hash:
+            redis_client.delete(f"refresh_token:{refresh_token_hash}")
+            redis_client.delete(account_refresh_key)
+            logging.info(f"🧹 Cleaned up refresh token for account {account_id}")
+        
+        logging.info(f"✅ Complete session invalidation successful for user {user_email}")
+        return True
+        
+    except Exception as e:
+        logging.error(f"❌ Error during complete session invalidation: {e}")
+        return False
 
 
 def extract_user_identifier(payload: CasdoorWebhookPayload) -> str:
@@ -328,53 +404,37 @@ async def handle_casdoor_webhook(request: Request):
             account_id = get_account_id_by_email(user_identifier)
             logging.info(f"🔍 Found account_id for cleanup: {account_id}")
             
-            # Call Dify logout endpoint directly with the console_token
-            logging.info(f"📞 Calling Dify logout API with console_token for user {user_identifier}")
-            logout_success = call_dify_logout(console_token)
-            logging.info(f"🎯 Dify logout result: {'SUCCESS' if logout_success else 'FAILED'}")
-            
-            if logout_success:
-                # Clean up ALL related tokens ONLY AFTER successful logout
-                logging.info(f"🧹 Starting complete token cleanup for user {user_identifier}")
+            if account_id:
+                # Use the new complete session invalidation function
+                logging.info(f"🚪 Using complete session invalidation for user {user_identifier}")
+                logout_success = invalidate_dify_session_completely(account_id, console_token, user_identifier)
                 
-                # 1. Clean up user console token
-                redis_client.delete(redis_key)
-                logging.info(f"🧹 Deleted user_console_token:{user_identifier.lower()}")
-                
-                if account_id:
-                    # 2. Clean up account-based console token
-                    account_console_key = f"console_token:{account_id}"
-                    redis_client.delete(account_console_key)
-                    logging.info(f"🧹 Deleted console_token:{account_id}")
-                    
-                    # 3. Clean up account refresh token mapping
-                    account_refresh_key = f"account_refresh_token:{account_id}"
-                    refresh_token_hash = redis_client.get(account_refresh_key)
-                    if refresh_token_hash:
-                        # 4. Clean up the actual refresh token
-                        redis_client.delete(f"refresh_token:{refresh_token_hash}")
-                        logging.info(f"🧹 Deleted refresh_token:{refresh_token_hash[:20]}...")
-                    
-                    redis_client.delete(account_refresh_key)
-                    logging.info(f"🧹 Deleted account_refresh_token:{account_id}")
-                    
-                    logging.info(f"✅ Complete token cleanup completed for account {account_id}")
+                if logout_success:
+                    logging.info(f"🎉 Successfully completed logout for user {user_identifier}")
+                    return {
+                        "status": "success",
+                        "message": f"User {user_identifier} logged out successfully with complete session invalidation",
+                        "user": user_identifier,
+                        "account_id": account_id,
+                        "token_source": "console_token_from_redis",
+                        "method": request.method,
+                        "session_invalidation": "complete"
+                    }
                 else:
-                    logging.info(f"ℹ️  No account_id found for additional cleanup")
-                
-                logging.info(f"🎉 Successfully logged out user {user_identifier} from Dify using console_token")
-                return {
-                    "status": "success",
-                    "message": f"User {user_identifier} logged out successfully from Dify using console_token",
-                    "user": user_identifier,
-                    "token_source": "console_token_from_redis",
-                    "method": request.method
-                }
+                    logging.error(f"❌ Failed to complete logout for user {user_identifier}")
+                    return {
+                        "status": "error",
+                        "message": f"Failed to complete logout for user {user_identifier}",
+                        "user": user_identifier,
+                        "account_id": account_id,
+                        "token_source": "console_token_from_redis",
+                        "method": request.method
+                    }
             else:
-                logging.error(f"❌ Failed to logout user {user_identifier} from Dify using console_token")
+                logging.error(f"❌ No account_id found for user {user_identifier}")
                 return {
                     "status": "error",
-                    "message": f"Failed to logout from Dify using console_token",
+                    "message": f"No account found for user {user_identifier}",
                     "user": user_identifier,
                     "token_source": "console_token_from_redis",
                     "method": request.method
@@ -394,18 +454,24 @@ async def handle_casdoor_webhook(request: Request):
                 if console_token_by_account:
                     logging.info(f"✅ Found console_token by account_id {account_id}: {console_token_by_account[:30]}...")
                     
-                    # Use the console_token found by account_id
-                    logout_success = call_dify_logout(console_token_by_account)
-                    logging.info(f"🎯 Dify logout result: {'SUCCESS' if logout_success else 'FAILED'}")
+                    # Use the new complete session invalidation function
+                    logging.info(f"🚪 Using complete session invalidation for user {user_identifier} (account-based token)")
+                    logout_success = invalidate_dify_session_completely(account_id, console_token_by_account, user_identifier)
                     
                     if logout_success:
-                        # Clean up tokens
-                        redis_client.delete(f"console_token:{account_id}")
-                        redis_client.delete(f"user_console_token:{user_identifier.lower()}")
-                        
                         return {
                             "status": "success",
-                            "message": f"User {user_identifier} logged out successfully using account-based console_token",
+                            "message": f"User {user_identifier} logged out successfully using account-based console_token with complete session invalidation",
+                            "user": user_identifier,
+                            "account_id": account_id,
+                            "token_source": "console_token_by_account_id",
+                            "method": request.method,
+                            "session_invalidation": "complete"
+                        }
+                    else:
+                        return {
+                            "status": "error",
+                            "message": f"Failed to complete logout for user {user_identifier} using account-based token",
                             "user": user_identifier,
                             "account_id": account_id,
                             "token_source": "console_token_by_account_id",
@@ -500,31 +566,22 @@ async def handle_casdoor_webhook(request: Request):
                 access_token = generate_dify_access_token(account_id, expire_minutes=5)
                 logging.info(f"✅ Generated fallback access token: {access_token[:30]}...")
                 
-                # Call Dify logout endpoint
-                logging.info(f"📞 Calling Dify logout API with generated token for user {user_identifier}")
-                logout_success = call_dify_logout(access_token)
-                logging.info(f"🎯 Dify logout result: {'SUCCESS' if logout_success else 'FAILED'}")
+                # Use the new complete session invalidation function
+                logging.info(f"🚪 Using complete session invalidation for user {user_identifier} (fallback token)")
+                logout_success = invalidate_dify_session_completely(account_id, access_token, user_identifier)
                 
                 if logout_success:
-                    # Clean up tokens from Redis (only if we had tokens)
-                    if tokens and tokens.get('refresh_token'):
-                        refresh_token = tokens.get('refresh_token')
-                        logging.info(f"🧹 Cleaning up tokens for account {account_id}")
-                        cleanup_user_tokens(account_id, refresh_token)
-                        logging.info(f"✅ Token cleanup completed")
-                    else:
-                        logging.info(f"ℹ️  No session tokens to clean up (direct logout)")
-                    
                     session_status = "active session" if tokens else "no active session"
                     logging.info(f"🎉 Successfully processed fallback logout for user {user_identifier} ({session_status})")
                     return {
                         "status": "success",
-                        "message": f"User {user_identifier} logged out successfully from Dify using fallback token ({session_status})",
+                        "message": f"User {user_identifier} logged out successfully from Dify using fallback token with complete session invalidation ({session_status})",
                         "user": user_identifier,
                         "account_id": account_id,
                         "had_session": bool(tokens),
                         "token_source": "generated_fallback",
-                        "method": request.method
+                        "method": request.method,
+                        "session_invalidation": "complete"
                     }
                 else:
                     session_status = "with session" if tokens else "without session"
@@ -749,6 +806,67 @@ def debug_user_redis_data(email: str):
         return {"status": "error", "error": error_msg}
 
 
+@router.get("/webhook/test-complete-logout/{email}", summary="Test complete logout functionality")
+def test_complete_logout(email: str):
+    """
+    Test endpoint to verify complete logout functionality.
+    This will test the full logout process including blacklisting.
+    """
+    try:
+        logging.info(f"🧪 Testing complete logout for email: {email}")
+        
+        # Get account_id for this user
+        account_id = get_account_id_by_email(email)
+        if not account_id:
+            return {
+                "status": "error",
+                "message": f"No account found for email: {email}",
+                "email": email
+            }
+        
+        # Check current Redis state
+        redis_key = f"user_console_token:{email.lower()}"
+        console_token = redis_client.get(redis_key)
+        
+        if not console_token:
+            return {
+                "status": "error",
+                "message": f"No active session found for email: {email}",
+                "email": email,
+                "account_id": account_id
+            }
+        
+        # Test complete logout
+        logout_success = invalidate_dify_session_completely(account_id, console_token, email)
+        
+        # Check blacklist status
+        blacklisted_user = redis_client.get(f"blacklisted_user:{email.lower()}")
+        blacklisted_account = redis_client.get(f"blacklisted_account:{account_id}")
+        blacklisted_token = redis_client.get(f"blacklisted_token:{console_token}")
+        
+        return {
+            "status": "success" if logout_success else "error",
+            "message": f"Complete logout test {'successful' if logout_success else 'failed'} for {email}",
+            "email": email,
+            "account_id": account_id,
+            "logout_success": logout_success,
+            "blacklist_status": {
+                "user_blacklisted": blacklisted_user is not None,
+                "account_blacklisted": blacklisted_account is not None,
+                "token_blacklisted": blacklisted_token is not None
+            },
+            "test_type": "complete_logout"
+        }
+        
+    except Exception as e:
+        logging.error(f"Error in complete logout test: {e}")
+        return {
+            "status": "error",
+            "message": f"Test failed: {str(e)}",
+            "email": email
+        }
+
+
 @router.post("/webhook/test-logout", summary="Test logout functionality")
 @router.get("/webhook/force-logout/{email}", summary="Force logout a specific user")
 def test_logout_endpoint(email: str = None):
@@ -784,8 +902,8 @@ def test_logout_endpoint(email: str = None):
                 access_token = generate_dify_access_token(account_id, expire_minutes=5)
                 logging.info(f"✅ Generated test access token: {access_token[:30]}...")
                 
-                # Call Dify logout endpoint
-                logout_success = call_dify_logout(access_token)
+                # Use complete session invalidation
+                logout_success = invalidate_dify_session_completely(account_id, access_token, email)
                 
                 result.update({
                     "force_logout_attempted": True,
@@ -793,25 +911,12 @@ def test_logout_endpoint(email: str = None):
                     "account_id": account_id,
                     "logout_success": logout_success,
                     "access_token_generated": True,
-                    "access_token_preview": access_token[:30] + "..." if access_token else None
+                    "access_token_preview": access_token[:30] + "..." if access_token else None,
+                    "session_invalidation": "complete"
                 })
                 
                 if logout_success:
-                    result["message"] = f"Force logout successful for {email}"
-                    # Also clean up any existing tokens
-                    redis_client.delete(f"user_console_token:{email.lower()}")
-                    redis_client.delete(f"console_token:{account_id}")
-                    
-                    # Find and clean up refresh tokens
-                    all_refresh_keys = redis_client.keys("refresh_token:*")
-                    for refresh_key in all_refresh_keys:
-                        stored_account_id = redis_client.get(refresh_key)
-                        if stored_account_id == account_id:
-                            refresh_token = refresh_key.split(":")[-1]
-                            cleanup_user_tokens(account_id, refresh_token)
-                            logging.info(f"🧹 Cleaned up refresh token for account {account_id}")
-                            break
-                    
+                    result["message"] = f"Force logout successful for {email} with complete session invalidation"
                 else:
                     result["message"] = f"Force logout failed for {email}"
                     

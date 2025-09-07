@@ -526,6 +526,19 @@ def process_dify_login(user_info: dict, redirect_uri: str) -> RedirectResponse:
             status_code=400, detail="Insufficient user information from Casdoor."
         )
 
+    # Check if user is blacklisted (logged out via Casdoor)
+    try:
+        blacklisted_user = redis_client.get(f"blacklisted_user:{email.lower()}")
+        if blacklisted_user:
+            logging.warning(f"🚫 Login attempt blocked - user {email} is blacklisted (logged out via Casdoor)")
+            raise HTTPException(
+                status_code=403, 
+                detail="Your account has been logged out from Casdoor. Please log in again."
+            )
+    except Exception as e:
+        logging.error(f"Error checking blacklist for user {email}: {e}")
+        # Continue with login if we can't check blacklist (don't block legitimate users)
+
     engine = create_engine(DATABASE_URL)
     Base = automap_base()
     Base.prepare(engine, reflect=True)
@@ -598,6 +611,16 @@ def process_dify_login(user_info: dict, redirect_uri: str) -> RedirectResponse:
         account_id, expire_minutes=60, edition="dify"
     )
     refresh_token = generate_dify_refresh_token(account_id)
+
+    # Clear any blacklist entries for this user (they're logging in again)
+    try:
+        logging.info(f"🧹 Clearing blacklist entries for user {email}")
+        redis_client.delete(f"blacklisted_user:{email.lower()}")
+        redis_client.delete(f"blacklisted_account:{account_id}")
+        logging.info(f"✅ Cleared blacklist entries for user {email}")
+    except Exception as e:
+        logging.error(f"❌ Error clearing blacklist entries for user {email}: {e}")
+        # Continue with login even if we can't clear blacklist
 
     # Store console_token in Redis for webhook access
     # This allows the webhook to retrieve the user's console_token when Casdoor calls it

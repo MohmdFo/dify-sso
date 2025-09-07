@@ -7,6 +7,7 @@ from fastapi_pagination import add_pagination
 from fastapi_versioning import VersionedFastAPI
 
 from apps.auth.routers import router as dify_auth_router
+from apps.auth.middleware import check_blacklisted_tokens_middleware
 from apps.core.routers.health import router as health_router
 from apps.metrics import metrics_router, setup_metrics
 from apps.metrics.middleware import (
@@ -24,7 +25,8 @@ app = FastAPI(
     version="v1.0.0",
 )
 
-# Add metrics middleware (must be added before other middleware)
+# Add middleware (order matters - blacklist check should be early)
+app.middleware("http")(check_blacklisted_tokens_middleware)
 app.add_middleware(PrometheusMetricsMiddleware, app_name="dify-sso-gateway")
 app.add_middleware(MetricsContextMiddleware)
 
