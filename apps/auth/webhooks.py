@@ -312,11 +312,21 @@ async def handle_casdoor_webhook(request: Request):
         redis_key = f"user_console_token:{user_identifier.lower()}"
         logging.info(f"🔍 Looking for console_token in Redis with key: {redis_key}")
         
+        # Debug: Show all available console token keys
+        all_console_keys = redis_client.keys("user_console_token:*")
+        all_account_console_keys = redis_client.keys("console_token:*")
+        logging.info(f"🔍 All available user_console_token keys: {all_console_keys}")
+        logging.info(f"🔍 All available console_token keys: {all_account_console_keys}")
+        
         console_token = redis_client.get(redis_key)
         
         if console_token:
             logging.info(f"✅ Found console_token in Redis for user {user_identifier}: {console_token[:30]}...")
             logging.info(f"🎯 Console token length: {len(console_token)} characters")
+            
+            # Get account_id BEFORE calling logout (for cleanup)
+            account_id = get_account_id_by_email(user_identifier)
+            logging.info(f"🔍 Found account_id for cleanup: {account_id}")
             
             # Call Dify logout endpoint directly with the console_token
             logging.info(f"📞 Calling Dify logout API with console_token for user {user_identifier}")
@@ -324,24 +334,33 @@ async def handle_casdoor_webhook(request: Request):
             logging.info(f"🎯 Dify logout result: {'SUCCESS' if logout_success else 'FAILED'}")
             
             if logout_success:
-                # Clean up console_token from Redis
-                logging.info(f"🧹 Cleaning up console_token for user {user_identifier}")
-                redis_client.delete(redis_key)
+                # Clean up ALL related tokens ONLY AFTER successful logout
+                logging.info(f"🧹 Starting complete token cleanup for user {user_identifier}")
                 
-                # Also clean up any other Redis tokens if they exist
-                logging.info(f"🧹 Checking for additional tokens to clean up for user {user_identifier}")
-                tokens = get_user_tokens_from_redis(user_identifier)
-                if tokens:
-                    refresh_token = tokens.get('refresh_token')
-                    account_id = tokens.get('account_id')
-                    if refresh_token and account_id:
-                        logging.info(f"🧹 Cleaning up additional Redis tokens for account {account_id}")
-                        cleanup_user_tokens(account_id, refresh_token)
-                        # Also clean up the console_token by account_id if it exists
-                        redis_client.delete(f"console_token:{account_id}")
-                        logging.info(f"✅ Complete token cleanup completed")
+                # 1. Clean up user console token
+                redis_client.delete(redis_key)
+                logging.info(f"🧹 Deleted user_console_token:{user_identifier.lower()}")
+                
+                if account_id:
+                    # 2. Clean up account-based console token
+                    account_console_key = f"console_token:{account_id}"
+                    redis_client.delete(account_console_key)
+                    logging.info(f"🧹 Deleted console_token:{account_id}")
+                    
+                    # 3. Clean up account refresh token mapping
+                    account_refresh_key = f"account_refresh_token:{account_id}"
+                    refresh_token_hash = redis_client.get(account_refresh_key)
+                    if refresh_token_hash:
+                        # 4. Clean up the actual refresh token
+                        redis_client.delete(f"refresh_token:{refresh_token_hash}")
+                        logging.info(f"🧹 Deleted refresh_token:{refresh_token_hash[:20]}...")
+                    
+                    redis_client.delete(account_refresh_key)
+                    logging.info(f"🧹 Deleted account_refresh_token:{account_id}")
+                    
+                    logging.info(f"✅ Complete token cleanup completed for account {account_id}")
                 else:
-                    logging.info(f"ℹ️  No additional Redis tokens to clean up")
+                    logging.info(f"ℹ️  No account_id found for additional cleanup")
                 
                 logging.info(f"🎉 Successfully logged out user {user_identifier} from Dify using console_token")
                 return {
