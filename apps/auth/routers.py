@@ -200,7 +200,3 @@ def auth_status_protected(request: Request):
     
     logging.info(f"Protected auth status check: {response_data}")
     return response_data
-
-
-# Include webhook routes
-router.include_router(webhook_router, tags=["Webhooks"])
