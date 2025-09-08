@@ -263,10 +263,16 @@ def get_oauth_token(code: str) -> dict:
         "client_secret": CASDOOR_CLIENT_SECRET,
         "code": code,
     }
-    response = requests.post(url, data=payload)
-    if response.status_code != 200:
-        raise HTTPException(status_code=400, detail="Failed to obtain token")
-    return response.json()
+    max_retries = 3
+    for attempt in range(1, max_retries + 1):
+        response = requests.post(url, data=payload)
+        if response.status_code == 200:
+            return response.json()
+        logging.warning(f"Attempt {attempt}: Failed to obtain token from Casdoor (status {response.status_code}). Response: {response.text}")
+        if attempt < max_retries:
+            logging.info(f"Waiting 10 seconds before retrying token request...")
+            time.sleep(10)
+    raise HTTPException(status_code=400, detail=f"Failed to obtain token after {max_retries} attempts. Last response: {response.text}")
 
 
 def parse_jwt_token(token: str) -> dict:
