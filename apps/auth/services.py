@@ -390,29 +390,50 @@ def ensure_account_properties(account, session):
     Ensure account has all necessary properties for Dify compatibility.
     
     This function adds/updates fields that Dify expects for proper permission checking.
+    Only sets fields that actually exist in the database schema.
     """
     updated = False
     now = datetime.datetime.utcnow()
     
-    # Ensure account is not anonymous
-    if not hasattr(account, 'is_anonymous') or account.is_anonymous is None:
-        account.is_anonymous = False
-        updated = True
-        logging.info(f"Set is_anonymous=False for account {account.id}")
-    
-    # Update login timestamps
-    if not hasattr(account, 'last_login_at') or account.last_login_at is None:
-        account.last_login_at = now
-        updated = True
-    
-    if not hasattr(account, 'last_active_at') or account.last_active_at is None:
-        account.last_active_at = now
-        updated = True
-
-    if updated:
-        account.updated_at = now
-        session.commit()
-        logging.info(f"Updated account properties for {account.id}")
+    try:
+        # Get available columns to check what we can set
+        table_columns = [column.name for column in account.__table__.columns]
+        
+        # Ensure account is not anonymous (only if column exists)
+        if "is_anonymous" in table_columns:
+            if not hasattr(account, 'is_anonymous') or account.is_anonymous is None:
+                account.is_anonymous = False
+                updated = True
+                logging.info(f"Set is_anonymous=False for account {account.id}")
+        else:
+            logging.info(f"is_anonymous column does not exist in accounts table")
+        
+        # Update login timestamps (only if columns exist)
+        if "last_login_at" in table_columns:
+            if not hasattr(account, 'last_login_at') or account.last_login_at is None:
+                account.last_login_at = now
+                updated = True
+                logging.info(f"Set last_login_at for account {account.id}")
+        else:
+            logging.info(f"last_login_at column does not exist in accounts table")
+        
+        if "last_active_at" in table_columns:
+            if not hasattr(account, 'last_active_at') or account.last_active_at is None:
+                account.last_active_at = now
+                updated = True
+                logging.info(f"Set last_active_at for account {account.id}")
+        else:
+            logging.info(f"last_active_at column does not exist in accounts table")
+        
+        if updated:
+            account.updated_at = now
+            session.commit()
+            logging.info(f"Updated account properties for {account.id}")
+        else:
+            logging.info(f"No account properties needed updating for {account.id}")
+            
+    except Exception as e:
+        logging.error(f"Error updating account properties for {account.id}: {e}")
     
     return account
 
@@ -470,16 +491,30 @@ def ensure_tenant(account, session, Base):
         session.commit()
         logging.info(f"Created new tenant {tenant.id} for account {account.id}")
         
-        # Set the current tenant for the account
-        account.current_tenant_id = tenant.id
-        session.commit()
-        logging.info(f"Set current_tenant_id to {tenant.id} for account {account.id}")
+        # Set the current tenant for the account (only if column exists)
+        try:
+            table_columns = [column.name for column in account.__table__.columns]
+            if "current_tenant_id" in table_columns:
+                account.current_tenant_id = tenant.id
+                session.commit()
+                logging.info(f"Set current_tenant_id to {tenant.id} for account {account.id}")
+            else:
+                logging.info(f"current_tenant_id column does not exist in accounts table")
+        except Exception as e:
+            logging.warning(f"Could not set current_tenant_id: {e}")
     else:
-        # Ensure existing users have their current_tenant_id set
-        if not hasattr(account, 'current_tenant_id') or not account.current_tenant_id:
-            account.current_tenant_id = tenant.id
-            session.commit()
-            logging.info(f"Updated current_tenant_id to {tenant.id} for existing account {account.id}")
+        # Ensure existing users have their current_tenant_id set (only if column exists)
+        try:
+            table_columns = [column.name for column in account.__table__.columns]
+            if "current_tenant_id" in table_columns:
+                if not hasattr(account, 'current_tenant_id') or not account.current_tenant_id:
+                    account.current_tenant_id = tenant.id
+                    session.commit()
+                    logging.info(f"Updated current_tenant_id to {tenant.id} for existing account {account.id}")
+            else:
+                logging.info(f"current_tenant_id column does not exist in accounts table")
+        except Exception as e:
+            logging.warning(f"Could not update current_tenant_id: {e}")
     
     return tenant
 
@@ -605,36 +640,81 @@ def process_dify_login(user_info: dict, redirect_uri: str) -> RedirectResponse:
     account = session.query(Account).filter_by(email=email).first()
     if account:
         logging.info(f"Existing account found for email: {email}")
-        # Update existing account's login activity
-        account.last_login_at = datetime.datetime.utcnow()
-        account.last_active_at = datetime.datetime.utcnow()
-        account.updated_at = datetime.datetime.utcnow()
-        # Ensure account is properly initialized
-        if not hasattr(account, 'is_anonymous') or account.is_anonymous is None:
-            account.is_anonymous = False
-        session.commit()
-        logging.info(f"Updated login activity for existing account: {email}")
+        
+        # Update existing account's login activity (only if columns exist)
+        try:
+            table_columns = [column.name for column in Account.__table__.columns]
+            
+            # Always update the basic timestamp
+            account.updated_at = datetime.datetime.utcnow()
+            
+            # Update login timestamps only if columns exist
+            if "last_login_at" in table_columns:
+                account.last_login_at = datetime.datetime.utcnow()
+                logging.info(f"Updated last_login_at for existing account: {email}")
+            
+            if "last_active_at" in table_columns:
+                account.last_active_at = datetime.datetime.utcnow()
+                logging.info(f"Updated last_active_at for existing account: {email}")
+            
+            # Ensure account is properly initialized (only if column exists)
+            if "is_anonymous" in table_columns:
+                if not hasattr(account, 'is_anonymous') or account.is_anonymous is None:
+                    account.is_anonymous = False
+                    logging.info(f"Set is_anonymous=False for existing account: {email}")
+            
+            session.commit()
+            logging.info(f"Updated login activity for existing account: {email}")
+            
+        except Exception as e:
+            logging.error(f"Error updating existing account properties: {e}")
+            # Just update the basic timestamp
+            account.updated_at = datetime.datetime.utcnow()
+            session.commit()
         
         # Ensure all account properties are set correctly
         ensure_account_properties(account, session)
     else:
         logging.info(f"No account found for email: {email}. Creating a new account.")
-        account = Account(
-            email=email,
-            name=name,
-            status="active",
-            created_at=datetime.datetime.utcnow(),
-            updated_at=datetime.datetime.utcnow(),
-            initialized_at=datetime.datetime.utcnow(),
-            interface_language="fa-IR",
-            interface_theme="light",
-            timezone="Asia/Tehran",
-            is_anonymous=False,  # Ensure user is not anonymous
-            last_login_at=datetime.datetime.utcnow(),  # Set last login time
-            last_active_at=datetime.datetime.utcnow(),  # Set last active time
-        )
+        
+        # Create account with only the fields that exist in the database schema
+        account_data = {
+            "email": email,
+            "name": name,
+            "status": "active",
+            "created_at": datetime.datetime.utcnow(),
+            "updated_at": datetime.datetime.utcnow(),
+            "initialized_at": datetime.datetime.utcnow(),
+            "interface_language": "fa-IR",
+            "interface_theme": "light",
+            "timezone": "Asia/Tehran",
+        }
+        
+        # Check if optional columns exist before setting them
+        try:
+            # Try to get the table columns to see what's available
+            table_columns = [column.name for column in Account.__table__.columns]
+            
+            # Only add fields that exist in the schema
+            if "is_anonymous" in table_columns:
+                account_data["is_anonymous"] = False
+                logging.info("Setting is_anonymous=False for new account")
+            
+            if "last_login_at" in table_columns:
+                account_data["last_login_at"] = datetime.datetime.utcnow()
+                logging.info("Setting last_login_at for new account")
+            
+            if "last_active_at" in table_columns:
+                account_data["last_active_at"] = datetime.datetime.utcnow()
+                logging.info("Setting last_active_at for new account")
+                
+        except Exception as e:
+            logging.warning(f"Could not check table columns: {e}")
+        
+        account = Account(**account_data)
         session.add(account)
         session.commit()
+        logging.info(f"Created new account with available fields: {list(account_data.keys())}")
 
     account_id = str(account.id)
 

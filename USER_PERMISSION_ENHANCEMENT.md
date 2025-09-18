@@ -19,6 +19,25 @@ This document outlines the recent enhancements made to the Dify SSO Gateway to i
 - `current_tenant_id` - Critical for workspace access
 - Proper tenant role assignments (`owner` vs other roles)
 
+## 🚨 IMPORTANT: Database Schema Issue Discovered
+
+### The Problem
+During deployment testing, we discovered that the Dify database schema is missing several columns that the official Dify repository expects:
+
+- `accounts.is_anonymous` - Required for user authentication status
+- `accounts.last_login_at` - Needed for session management  
+- `accounts.last_active_at` - Required for activity tracking
+- `accounts.current_tenant_id` - Critical for workspace access
+
+### The Solution
+We've created a **database migration script** that safely adds these columns and updates existing data.
+
+### ⚠️ Critical Note
+**You MUST run the database migration BEFORE using the enhanced SSO code**, otherwise:
+- New user creation will fail with "invalid keyword argument" errors
+- Existing user login will not update properly
+- The fix_existing_users.py script will fail
+
 ## ✨ Changes Made
 
 ### 1. New Function: `ensure_account_properties()`
@@ -127,18 +146,52 @@ The enhanced system now properly integrates with Dify's permission checking:
 ## 🛠️ Files Modified
 
 ### Main Changes
-- **`apps/auth/services.py`**: Core authentication logic enhanced
-- **`fix_existing_users.py`**: Script to repair existing user accounts
-- **`test_user_access.py`**: Testing utility for verification
+- **`apps/auth/services.py`**: Core authentication logic enhanced with schema-aware field handling
+- **`migrate_database.py`**: **NEW** - Database migration script to add missing columns
+- **`fix_existing_users.py`**: Script to repair existing user accounts (updated for missing columns)
+- **`test_user_access.py`**: Testing utility for permission verification
 
 ### New Utility Scripts
-- **Database Repair Script**: Fixes existing users retroactively
+- **Database Migration Tool**: Safely adds missing columns to accounts table
+- **Database Repair Script**: Fixes existing users retroactively  
 - **Access Testing Tool**: Verifies user permissions against Dify API
 - **Schema Validation**: Checks database structure completeness
 
-## 📝 Next Steps After Deployment
+## � Quick Deployment Guide
 
-### 1. Immediate Actions
+### Correct Order of Operations:
+
+1. **Deploy code changes** (but don't restart the service yet)
+2. **Run database migration**: `python migrate_database.py`
+3. **Fix existing users**: `python fix_existing_users.py`  
+4. **Restart the SSO gateway service**
+5. **Test with existing and new users**
+
+### ⚠️ What NOT to do:
+- ❌ Don't restart the service before running the migration
+- ❌ Don't run fix_existing_users.py before the migration
+- ❌ Don't skip the migration step
+
+---
+
+## �📝 Next Steps After Deployment
+
+### 1. Database Migration (REQUIRED FIRST)
+
+#### Add Missing Database Columns
+```bash
+# IMPORTANT: Run this FIRST to add required columns
+python migrate_database.py
+```
+
+**What this does**:
+- Adds `is_anonymous` column to distinguish authenticated users
+- Adds `last_login_at` and `last_active_at` columns for activity tracking  
+- Adds `current_tenant_id` column for workspace access
+- Sets up foreign key constraints
+- Updates existing users with proper default values
+
+### 2. Fix Existing Users
 
 #### Run the User Fix Script
 ```bash
@@ -148,7 +201,7 @@ python fix_existing_users.py
 
 **What this does**:
 - Scans all existing accounts
-- Adds missing `is_anonymous`, `last_login_at`, `last_active_at` fields
+- Adds missing fields that exist in the database schema
 - Sets `current_tenant_id` for accounts missing it
 - Updates tenant roles to `owner` if needed
 - Provides detailed logging of all changes
@@ -162,7 +215,7 @@ check_database_schema()
 "
 ```
 
-### 2. Testing & Verification
+### 3. Testing & Verification
 
 #### Test User Access
 ```bash
@@ -187,7 +240,7 @@ tail -f /path/to/your/sso-gateway/logs
 # ✅ Stored console_token for email: {email}
 ```
 
-### 3. User Experience Testing
+### 4. User Experience Testing
 
 #### Test New User Registration
 1. Use an email not in the system
@@ -199,7 +252,7 @@ tail -f /path/to/your/sso-gateway/logs
 2. Confirm enhanced properties are applied
 3. Check that all Dify features are accessible
 
-### 4. Production Monitoring
+### 5. Production Monitoring
 
 #### Key Metrics to Watch
 - **Authentication Success Rate**: Should remain high
@@ -217,7 +270,7 @@ grep "permission denied" /var/log/dify.log
 grep "403" /var/log/dify.log
 ```
 
-### 5. Database Verification Queries
+### 6. Database Verification Queries
 
 #### Check User Properties
 ```sql
@@ -266,7 +319,7 @@ WHERE NOT EXISTS (
 );
 ```
 
-### 6. Rollback Plan (If Needed)
+### 7. Rollback Plan (If Needed)
 
 If issues arise, you can revert by:
 
@@ -281,7 +334,7 @@ git reset --hard HEAD~1
 pg_restore -d dify your_backup_file.sql
 ```
 
-### 7. Long-term Maintenance
+### 8. Long-term Maintenance
 
 #### Regular Health Checks
 - Run user fix script monthly
@@ -339,14 +392,16 @@ After deployment and running the fix scripts, users should experience:
 
 | Issue | Symptoms | Solution |
 |-------|----------|----------|
-| 403 Forbidden | Can't access apps/datasets | Run fix_existing_users.py |
-| Missing workspace | No workspace shown | Check current_tenant_id |
-| Persian interface issues | UI problems | Update language to en-US |
+| **Column does not exist** | `UndefinedColumn: column a.is_anonymous does not exist` | Run `python migrate_database.py` first |
+| **Invalid keyword argument** | `'is_anonymous' is an invalid keyword argument` | Run database migration before deploying code |
+| 403 Forbidden | Can't access apps/datasets | Run `python fix_existing_users.py` after migration |
+| Missing workspace | No workspace shown | Check current_tenant_id with migration script |
+| Script fails with column errors | Fix script crashes on missing columns | Updated scripts now handle missing columns gracefully |
 | Session expiry | Frequent re-logins | Verify Redis connectivity |
 
 ## 📊 Validation Checklist
 
-- [ ] Fix script executed successfully
+- [ ] Fix script executed **successfully**
 - [ ] All existing users have `current_tenant_id`
 - [ ] New users get all required fields
 - [ ] Test user can access all Dify features

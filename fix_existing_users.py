@@ -47,54 +47,62 @@ def check_and_fix_accounts():
         # Get all accounts
         accounts = session.query(Account).all()
         logging.info(f"Found {len(accounts)} accounts to check")
+        # Get available columns first to check what we can update
+        try:
+            table_columns = [column.name for column in Account.__table__.columns]
+            logging.info(f"Available columns in accounts table: {table_columns}")
+        except Exception as e:
+            logging.error(f"Could not get table columns: {e}")
+            table_columns = []
         
         for account in accounts:
             updated = False
             
-            # Check and fix is_anonymous field
-            if not hasattr(account, 'is_anonymous') or account.is_anonymous is None:
-                account.is_anonymous = False
-                updated = True
-                logging.info(f"Fixed is_anonymous for account {account.email}")
-            
-            # Check and fix last_login_at field
-            if not hasattr(account, 'last_login_at') or account.last_login_at is None:
-                account.last_login_at = datetime.datetime.utcnow()
-                updated = True
-                logging.info(f"Set last_login_at for account {account.email}")
-            
-            # Check and fix last_active_at field
-            if not hasattr(account, 'last_active_at') or account.last_active_at is None:
-                account.last_active_at = datetime.datetime.utcnow()
-                updated = True
-                logging.info(f"Set last_active_at for account {account.email}")
-            
-            # Check and fix current_tenant_id
-            if not hasattr(account, 'current_tenant_id') or account.current_tenant_id is None:
-                # Find the tenant for this account
-                tenant_join = session.query(TenantAccountJoin).filter_by(
-                    account_id=account.id
-                ).first()
-                
-                if tenant_join:
-                    account.current_tenant_id = tenant_join.tenant_id
+            # Check and fix is_anonymous field (only if column exists)
+            if "is_anonymous" in table_columns:
+                if not hasattr(account, 'is_anonymous') or account.is_anonymous is None:
+                    account.is_anonymous = False
                     updated = True
-                    logging.info(f"Set current_tenant_id for account {account.email}")
-                else:
-                    logging.warning(f"No tenant found for account {account.email}")
+                    logging.info(f"Fixed is_anonymous for account {account.email}")
+            else:
+                logging.info(f"is_anonymous column does not exist - skipping")
             
-            # Check interface language (ensure it's compatible)
-            if hasattr(account, 'interface_language') and account.interface_language == 'fa-IR':
-                account.interface_language = 'en-US'
-                updated = True
-                logging.info(f"Updated interface_language for account {account.email}")
+            # Check and fix last_login_at field (only if column exists)
+            if "last_login_at" in table_columns:
+                if not hasattr(account, 'last_login_at') or account.last_login_at is None:
+                    account.last_login_at = datetime.datetime.utcnow()
+                    updated = True
+                    logging.info(f"Set last_login_at for account {account.email}")
+            else:
+                logging.info(f"last_login_at column does not exist - skipping")
             
-            # Check timezone (ensure it's compatible)
-            if hasattr(account, 'timezone') and account.timezone == 'Asia/Tehran':
-                account.timezone = 'UTC'
-                updated = True
-                logging.info(f"Updated timezone for account {account.email}")
+            # Check and fix last_active_at field (only if column exists)
+            if "last_active_at" in table_columns:
+                if not hasattr(account, 'last_active_at') or account.last_active_at is None:
+                    account.last_active_at = datetime.datetime.utcnow()
+                    updated = True
+                    logging.info(f"Set last_active_at for account {account.email}")
+            else:
+                logging.info(f"last_active_at column does not exist - skipping")
             
+            # Check and fix current_tenant_id (only if column exists)
+            if "current_tenant_id" in table_columns:
+                if not hasattr(account, 'current_tenant_id') or account.current_tenant_id is None:
+                    # Find the tenant for this account
+                    tenant_join = session.query(TenantAccountJoin).filter_by(
+                        account_id=account.id
+                    ).first()
+                    
+                    if tenant_join:
+                        account.current_tenant_id = tenant_join.tenant_id
+                        updated = True
+                        logging.info(f"Set current_tenant_id for account {account.email}")
+                    else:
+                        logging.warning(f"No tenant found for account {account.email}")
+            else:
+                logging.info(f"current_tenant_id column does not exist - skipping")
+            
+            # Always update basic timestamps if possible
             if updated:
                 account.updated_at = datetime.datetime.utcnow()
                 session.commit()
@@ -218,31 +226,88 @@ def print_summary():
     with engine.connect() as conn:
         logging.info("📊 User Summary:")
         
-        result = conn.execute(text("""
-            SELECT 
-                a.id,
-                a.email,
-                a.name,
-                a.status,
-                a.is_anonymous,
-                a.current_tenant_id,
-                a.interface_language,
-                a.timezone,
-                taj.role,
-                taj.current,
-                t.name as tenant_name
-            FROM accounts a
-            LEFT JOIN tenant_account_joins taj ON a.id = taj.account_id
-            LEFT JOIN tenants t ON taj.tenant_id = t.id
-            ORDER BY a.email
-        """))
-        
-        for row in result:
-            logging.info(f"  👤 {row[1]} ({row[2]})")
-            logging.info(f"     Status: {row[3]}, Anonymous: {row[4]}")
-            logging.info(f"     Tenant: {row[10]} (Role: {row[8]}, Current: {row[9]})")
-            logging.info(f"     Language: {row[6]}, Timezone: {row[7]}")
-            logging.info("")
+        # First, check what columns are available
+        try:
+            columns_result = conn.execute(text("""
+                SELECT column_name 
+                FROM information_schema.columns 
+                WHERE table_name = 'accounts'
+            """))
+            available_columns = [row[0] for row in columns_result]
+            logging.info(f"Available columns in accounts table: {available_columns}")
+            
+            # Build dynamic query based on available columns
+            select_fields = ["a.id", "a.email", "a.name", "a.status"]
+            
+            if "is_anonymous" in available_columns:
+                select_fields.append("a.is_anonymous")
+            else:
+                select_fields.append("NULL as is_anonymous")
+            
+            if "current_tenant_id" in available_columns:
+                select_fields.append("a.current_tenant_id")
+            else:
+                select_fields.append("NULL as current_tenant_id")
+            
+            if "interface_language" in available_columns:
+                select_fields.append("a.interface_language")
+            else:
+                select_fields.append("NULL as interface_language")
+            
+            if "timezone" in available_columns:
+                select_fields.append("a.timezone")
+            else:
+                select_fields.append("NULL as timezone")
+            
+            query = f"""
+                SELECT 
+                    {', '.join(select_fields)},
+                    taj.role,
+                    taj.current,
+                    t.name as tenant_name
+                FROM accounts a
+                LEFT JOIN tenant_account_joins taj ON a.id = taj.account_id
+                LEFT JOIN tenants t ON taj.tenant_id = t.id
+                ORDER BY a.email
+            """
+            
+            result = conn.execute(text(query))
+            
+            for row in result:
+                logging.info(f"  👤 {row[1]} ({row[2]})")
+                logging.info(f"     Status: {row[3]}, Anonymous: {row[4]}")
+                logging.info(f"     Current Tenant ID: {row[5]}")
+                logging.info(f"     Tenant: {row[10]} (Role: {row[8]}, Current: {row[9]})")
+                logging.info(f"     Language: {row[6]}, Timezone: {row[7]}")
+                logging.info("")
+                
+        except Exception as e:
+            logging.error(f"Error generating summary: {e}")
+            # Fallback to basic query
+            try:
+                result = conn.execute(text("""
+                    SELECT 
+                        a.id,
+                        a.email,
+                        a.name,
+                        a.status,
+                        taj.role,
+                        taj.current,
+                        t.name as tenant_name
+                    FROM accounts a
+                    LEFT JOIN tenant_account_joins taj ON a.id = taj.account_id
+                    LEFT JOIN tenants t ON taj.tenant_id = t.id
+                    ORDER BY a.email
+                """))
+                
+                for row in result:
+                    logging.info(f"  👤 {row[1]} ({row[2]})")
+                    logging.info(f"     Status: {row[3]}")
+                    logging.info(f"     Tenant: {row[6]} (Role: {row[4]}, Current: {row[5]})")
+                    logging.info("")
+                    
+            except Exception as e2:
+                logging.error(f"Even basic summary failed: {e2}")
 
 def main():
     logging.info("🚀 Starting user permissions fix script...")
