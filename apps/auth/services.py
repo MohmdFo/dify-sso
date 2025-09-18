@@ -385,6 +385,38 @@ def parse_jwt_token(token: str) -> dict:
             )
 
 
+def ensure_account_properties(account, session):
+    """
+    Ensure account has all necessary properties for Dify compatibility.
+    
+    This function adds/updates fields that Dify expects for proper permission checking.
+    """
+    updated = False
+    now = datetime.datetime.utcnow()
+    
+    # Ensure account is not anonymous
+    if not hasattr(account, 'is_anonymous') or account.is_anonymous is None:
+        account.is_anonymous = False
+        updated = True
+        logging.info(f"Set is_anonymous=False for account {account.id}")
+    
+    # Update login timestamps
+    if not hasattr(account, 'last_login_at') or account.last_login_at is None:
+        account.last_login_at = now
+        updated = True
+    
+    if not hasattr(account, 'last_active_at') or account.last_active_at is None:
+        account.last_active_at = now
+        updated = True
+
+    if updated:
+        account.updated_at = now
+        session.commit()
+        logging.info(f"Updated account properties for {account.id}")
+    
+    return account
+
+
 def ensure_tenant(account, session, Base):
     """
     Ensure that a tenant exists for the provided account in the database.
@@ -437,6 +469,18 @@ def ensure_tenant(account, session, Base):
         session.add(ta)
         session.commit()
         logging.info(f"Created new tenant {tenant.id} for account {account.id}")
+        
+        # Set the current tenant for the account
+        account.current_tenant_id = tenant.id
+        session.commit()
+        logging.info(f"Set current_tenant_id to {tenant.id} for account {account.id}")
+    else:
+        # Ensure existing users have their current_tenant_id set
+        if not hasattr(account, 'current_tenant_id') or not account.current_tenant_id:
+            account.current_tenant_id = tenant.id
+            session.commit()
+            logging.info(f"Updated current_tenant_id to {tenant.id} for existing account {account.id}")
+    
     return tenant
 
 
@@ -561,6 +605,18 @@ def process_dify_login(user_info: dict, redirect_uri: str) -> RedirectResponse:
     account = session.query(Account).filter_by(email=email).first()
     if account:
         logging.info(f"Existing account found for email: {email}")
+        # Update existing account's login activity
+        account.last_login_at = datetime.datetime.utcnow()
+        account.last_active_at = datetime.datetime.utcnow()
+        account.updated_at = datetime.datetime.utcnow()
+        # Ensure account is properly initialized
+        if not hasattr(account, 'is_anonymous') or account.is_anonymous is None:
+            account.is_anonymous = False
+        session.commit()
+        logging.info(f"Updated login activity for existing account: {email}")
+        
+        # Ensure all account properties are set correctly
+        ensure_account_properties(account, session)
     else:
         logging.info(f"No account found for email: {email}. Creating a new account.")
         account = Account(
@@ -573,6 +629,9 @@ def process_dify_login(user_info: dict, redirect_uri: str) -> RedirectResponse:
             interface_language="fa-IR",
             interface_theme="light",
             timezone="Asia/Tehran",
+            is_anonymous=False,  # Ensure user is not anonymous
+            last_login_at=datetime.datetime.utcnow(),  # Set last login time
+            last_active_at=datetime.datetime.utcnow(),  # Set last active time
         )
         session.add(account)
         session.commit()
