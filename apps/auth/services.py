@@ -28,6 +28,9 @@ from dotenv import load_dotenv
 from fastapi import HTTPException
 from fastapi.responses import RedirectResponse
 from sqlalchemy import create_engine
+
+# Setup logging
+logger = logging.getLogger(__name__)
 from sqlalchemy.ext.automap import automap_base
 from sqlalchemy.orm import sessionmaker
 
@@ -85,6 +88,9 @@ DATABASE_URL = f"postgresql://{DB_USER}:{DB_PASSWORD}@{DB_HOST}:{DB_PORT}/{DB_NA
 # Shared secret for generating Dify tokens
 SECRET_KEY = os.getenv("SECRET_KEY", "your-secret-key-here")
 
+# Default redirect URL for error cases
+DEFAULT_REDIRECT_URL = os.getenv("DEFAULT_REDIRECT_URL", "https://panel.ai-lab.ir/")
+
 # Redis configuration
 REDIS_HOST = os.getenv("REDIS_HOST", "localhost")
 REDIS_PORT = int(os.getenv("REDIS_PORT", "6379"))
@@ -109,6 +115,26 @@ redis_client = redis.Redis(
 # Dify Domain
 
 DIFY_DOMAIN = os.getenv("DIFY_DOMAIN")
+
+
+# Global error handling
+def handle_critical_error(error: Exception, context: str = "Unknown") -> RedirectResponse:
+    """
+    Global error handler that logs critical errors and redirects users to DEFAULT_REDIRECT_URL
+    instead of crashing the application.
+    
+    Args:
+        error: The exception that occurred
+        context: Context information about where the error occurred
+        
+    Returns:
+        RedirectResponse to DEFAULT_REDIRECT_URL
+    """
+    logger.critical(
+        f"Critical error in {context}: {type(error).__name__}: {str(error)}",
+        exc_info=True
+    )
+    return RedirectResponse(url=DEFAULT_REDIRECT_URL, status_code=302)
 
 
 def generate_dify_access_token(
@@ -272,7 +298,10 @@ def get_oauth_token(code: str) -> dict:
         if attempt < max_retries:
             logging.info(f"Waiting 10 seconds before retrying token request...")
             time.sleep(10)
-    raise HTTPException(status_code=400, detail=f"Failed to obtain token after {max_retries} attempts. Last response: {response.text}")
+    return handle_critical_error(
+        Exception(f"Failed to obtain token after {max_retries} attempts. Last response: {response.text}"),
+        "get_token_from_casdoor"
+    )
 
 
 def parse_jwt_token(token: str) -> dict:
@@ -293,9 +322,7 @@ def parse_jwt_token(token: str) -> dict:
         public_key = certificate.public_key()
     except Exception as e:
         logging.error(f"Error loading certificate: {str(e)}")
-        raise HTTPException(
-            status_code=500, detail=f"Certificate loading error: {str(e)}"
-        )
+        return handle_critical_error(e, "parse_jwt_token_certificate_loading")
 
     # First, try to decode without audience validation to see what the actual audience is
     try:
@@ -380,9 +407,7 @@ def parse_jwt_token(token: str) -> dict:
             )
         except Exception as fallback_error:
             logging.error(f"Fallback token decoding also failed: {str(fallback_error)}")
-            raise HTTPException(
-                status_code=400, detail=f"Token decoding failed: {str(fallback_error)}"
-            )
+            return handle_critical_error(fallback_error, "parse_jwt_token_decoding")
 
 
 def ensure_account_properties(account, session):
@@ -456,9 +481,9 @@ def ensure_tenant(account, session, Base):
         "tenants" not in Base.classes.keys()
         or "tenant_account_joins" not in Base.classes.keys()
     ):
-        raise HTTPException(
-            status_code=500,
-            detail="Tenants or tenant_account_joins table not found in database schema.",
+        return handle_critical_error(
+            Exception("Tenants or tenant_account_joins table not found in database schema."),
+            "ensure_tenant_database_schema_check"
         )
 
     Tenant = Base.classes.tenants
@@ -607,8 +632,9 @@ def process_dify_login(user_info: dict, redirect_uri: str) -> RedirectResponse:
         logging.error(f"Failed to extract email or open_id from user_info")
         logging.error(f"Email extraction result: {email}")
         logging.error(f"Open_id extraction result: {open_id}")
-        raise HTTPException(
-            status_code=400, detail="Insufficient user information from Casdoor."
+        return handle_critical_error(
+            Exception("Insufficient user information from Casdoor."),
+            "process_dify_login_user_info_validation"
         )
 
     # Check if user is blacklisted (logged out via Casdoor)
@@ -616,9 +642,9 @@ def process_dify_login(user_info: dict, redirect_uri: str) -> RedirectResponse:
         blacklisted_user = redis_client.get(f"blacklisted_user:{email.lower()}")
         if blacklisted_user:
             logging.warning(f"🚫 Login attempt blocked - user {email} is blacklisted (logged out via Casdoor)")
-            raise HTTPException(
-                status_code=403, 
-                detail="Your account has been logged out from Casdoor. Please log in again."
+            return handle_critical_error(
+                Exception("Your account has been logged out from Casdoor. Please log in again."),
+                "process_dify_login_blacklist_check"
             )
     except Exception as e:
         logging.error(f"Error checking blacklist for user {email}: {e}")
@@ -632,8 +658,9 @@ def process_dify_login(user_info: dict, redirect_uri: str) -> RedirectResponse:
 
     if "accounts" not in Base.classes.keys():
         session.close()
-        raise HTTPException(
-            status_code=500, detail="Accounts table not found in database schema."
+        return handle_critical_error(
+            Exception("Accounts table not found in database schema."),
+            "process_dify_login_accounts_table_check"
         )
     Account = Base.classes.accounts
 
@@ -746,8 +773,9 @@ def process_dify_login(user_info: dict, redirect_uri: str) -> RedirectResponse:
         session.commit()
     else:
         session.close()
-        raise HTTPException(
-            status_code=500, detail="account_integrates table not found in database."
+        return handle_critical_error(
+            Exception("account_integrates table not found in database."),
+            "process_dify_login_account_integrates_table_check"
         )
 
     ensure_tenant(account, session, Base)

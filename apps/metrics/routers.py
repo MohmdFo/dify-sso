@@ -7,10 +7,12 @@ proper content type headers and error handling.
 """
 
 import logging
+import os
 from typing import Any, Dict
 
+from dotenv import load_dotenv
 from fastapi import APIRouter, HTTPException, Request, Response
-from fastapi.responses import PlainTextResponse
+from fastapi.responses import PlainTextResponse, RedirectResponse
 from prometheus_client import CONTENT_TYPE_LATEST
 
 from .base import (
@@ -19,6 +21,34 @@ from .base import (
     get_metrics_registry,
     update_service_health,
 )
+
+# Load environment variables
+load_dotenv()
+
+# Setup logging
+logger = logging.getLogger(__name__)
+
+# Global error handling
+DEFAULT_REDIRECT_URL = os.getenv("DEFAULT_REDIRECT_URL", "https://panel.ai-lab.ir/")
+
+def handle_critical_error(error: Exception, context: str = "Unknown") -> RedirectResponse:
+    """
+    Global error handler that logs critical errors and redirects users to DEFAULT_REDIRECT_URL
+    instead of crashing the application.
+    
+    Args:
+        error: The exception that occurred
+        context: Context information about where the error occurred
+        
+    Returns:
+        RedirectResponse to DEFAULT_REDIRECT_URL
+    """
+    logger.critical(
+        f"Critical error in {context}: {type(error).__name__}: {str(error)}",
+        exc_info=True
+    )
+    return RedirectResponse(url=DEFAULT_REDIRECT_URL, status_code=302)
+
 
 logger = logging.getLogger(__name__)
 
@@ -99,7 +129,10 @@ async def get_metrics(request: Request) -> Response:
         )
 
         # Return error response
-        raise HTTPException(status_code=500, detail="Failed to generate metrics")
+        return handle_critical_error(
+            Exception("Failed to generate metrics"),
+            "metrics_endpoint"
+        )
 
 
 @metrics_router.get(
@@ -192,8 +225,9 @@ async def metrics_health_check() -> Dict[str, Any]:
         )
 
         # Return error response
-        raise HTTPException(
-            status_code=500, detail=f"Metrics system health check failed: {str(exc)}"
+        return handle_critical_error(
+            exc,
+            "metrics_system_health_check"
         )
 
 
@@ -276,8 +310,9 @@ async def get_metrics_info() -> Dict[str, Any]:
 
     except Exception as exc:
         logger.error(f"Error getting metrics info: {str(exc)}", exc_info=True)
-        raise HTTPException(
-            status_code=500, detail=f"Failed to get metrics info: {str(exc)}"
+        return handle_critical_error(
+            exc,
+            "metrics_info_endpoint"
         )
 
 
@@ -359,6 +394,7 @@ async def reset_metrics(request: Request) -> Dict[str, Any]:
 
     except Exception as exc:
         logger.error(f"Error resetting metrics: {str(exc)}", exc_info=True)
-        raise HTTPException(
-            status_code=500, detail=f"Failed to reset metrics: {str(exc)}"
+        return handle_critical_error(
+            exc,
+            "reset_metrics_endpoint"
         )

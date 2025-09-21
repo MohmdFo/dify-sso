@@ -12,13 +12,42 @@ import time
 from typing import Dict, Any
 
 import requests
+from dotenv import load_dotenv
 from fastapi import APIRouter, HTTPException, Request
+from fastapi.responses import RedirectResponse
 from pydantic import BaseModel
 
 from .services import redis_client, DATABASE_URL
 from sqlalchemy import create_engine
 from sqlalchemy.ext.automap import automap_base
 from sqlalchemy.orm import sessionmaker
+
+# Load environment variables
+load_dotenv()
+
+# Setup logging
+logger = logging.getLogger(__name__)
+
+# Global error handling
+DEFAULT_REDIRECT_URL = os.getenv("DEFAULT_REDIRECT_URL", "https://panel.ai-lab.ir/")
+
+def handle_critical_error(error: Exception, context: str = "Unknown") -> RedirectResponse:
+    """
+    Global error handler that logs critical errors and redirects users to DEFAULT_REDIRECT_URL
+    instead of crashing the application.
+    
+    Args:
+        error: The exception that occurred
+        context: Context information about where the error occurred
+        
+    Returns:
+        RedirectResponse to DEFAULT_REDIRECT_URL
+    """
+    logger.critical(
+        f"Critical error in {context}: {type(error).__name__}: {str(error)}",
+        exc_info=True
+    )
+    return RedirectResponse(url=DEFAULT_REDIRECT_URL, status_code=302)
 
 # Load environment variables
 DIFY_DOMAIN = os.getenv("DIFY_DOMAIN", "dify.ai-lab.ir")
@@ -312,7 +341,10 @@ def extract_user_identifier(payload: CasdoorWebhookPayload) -> str:
         logging.error(f"Could not extract user identifier from payload")
         logging.error(f"Extended user: {extended_user}")
         logging.error(f"Main user field: {payload.user}")
-        raise HTTPException(status_code=400, detail="Unable to identify user from webhook payload")
+        return handle_critical_error(
+            Exception("Unable to identify user from webhook payload"),
+            "extract_user_identifier"
+        )
     
     logging.info(f"Extracted user identifier: {user_identifier}")
     return user_identifier
@@ -371,7 +403,7 @@ async def handle_casdoor_webhook(request: Request):
             payload = CasdoorWebhookPayload(**payload_data)
         except Exception as e:
             logging.error(f"❌ Invalid webhook payload structure: {e}")
-            raise HTTPException(status_code=400, detail=f"Invalid payload structure: {str(e)}")
+            return handle_critical_error(e, "webhook_payload_validation")
         
         # Check if this is a logout action
         logging.info(f"🔍 Webhook action: '{payload.action}'")
@@ -610,7 +642,7 @@ async def handle_casdoor_webhook(request: Request):
         raise
     except Exception as e:
         logging.exception(f"Unexpected error in webhook handler: {e}")
-        raise HTTPException(status_code=500, detail=f"Internal server error: {str(e)}")
+        return handle_critical_error(e, "webhook_handler_unexpected_error")
 
 
 def test_redis_connection() -> bool:

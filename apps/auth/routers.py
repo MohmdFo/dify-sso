@@ -20,6 +20,31 @@ from .webhooks import router as webhook_router
 # Load environment variables from .env file
 load_dotenv()
 
+# Setup logging
+logger = logging.getLogger(__name__)
+
+# Global error handling
+DEFAULT_REDIRECT_URL = os.getenv("DEFAULT_REDIRECT_URL", "https://panel.ai-lab.ir/")
+
+def handle_critical_error(error: Exception, context: str = "Unknown") -> RedirectResponse:
+    """
+    Global error handler that logs critical errors and redirects users to DEFAULT_REDIRECT_URL
+    instead of crashing the application.
+    
+    Args:
+        error: The exception that occurred
+        context: Context information about where the error occurred
+        
+    Returns:
+        RedirectResponse to DEFAULT_REDIRECT_URL
+    """
+    logger.critical(
+        f"Critical error in {context}: {type(error).__name__}: {str(error)}",
+        exc_info=True
+    )
+    return RedirectResponse(url=DEFAULT_REDIRECT_URL, status_code=302)
+load_dotenv()
+
 router = APIRouter()
 
 
@@ -96,7 +121,10 @@ def callback(request: Request):
     """
     code = request.query_params.get("code")
     if not code:
-        raise HTTPException(status_code=400, detail="Missing authorization code")
+        return handle_critical_error(
+            Exception("Missing authorization code"),
+            "dify_callback_missing_code"
+        )
 
     logging.info(f"Received callback with code: {code}")
 
@@ -104,7 +132,10 @@ def callback(request: Request):
     logging.info(f"Token info from Casdoor: {token_info}")
     id_token = token_info.get("id_token")
     if not id_token:
-        raise HTTPException(status_code=400, detail="Token response missing id_token")
+        return handle_critical_error(
+            Exception("Token response missing id_token"),
+            "dify_callback_missing_id_token"
+        )
 
     try:
         user_info = parse_jwt_token(id_token)
@@ -112,7 +143,7 @@ def callback(request: Request):
         logging.info(f"User info from JWT: {user_info}")
     except Exception as e:
         logging.exception("Error parsing token")
-        raise HTTPException(status_code=400, detail=f"Error parsing token: {str(e)}")
+        return handle_critical_error(e, "dify_callback_parse_jwt_token")
 
     # Load DIFY_DOMAIN from environment variables
     dify_domain = os.getenv("DIFY_DOMAIN", "dify.ai-lab.ir")
