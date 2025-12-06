@@ -1580,4 +1580,8 @@ dev = ["black (>=19.3b0) ; python_version >= \"3.6\"", "pytest (>=4.6.2)"]
 [metadata]
 lock-version = "2.1"
 python-versions = ">=3.12,<4.0"
+<<<<<<< HEAD
 content-hash = "907abf418b99712c508e1f8b3a0c11f12b152db52371c9640c7386b223efb8c3"
+=======
+content-hash = "150bbc2e654955575816741bad8c8db06968473fdbe5b6125919190108628088"
+>>>>>>> c0dc4637d3be186aaa89392fb69e21d72e3d2e4e
