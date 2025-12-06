@@ -126,6 +126,78 @@ def console_token():
     """Mock console token for testing."""
     return "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ0ZXN0LXVzZXIiLCJlbWFpbCI6InRlc3RAZXhhbXBsZS5jb20iLCJleHAiOjk5OTk5OTk5OTl9.test"
 
+@pytest.fixture
+def mock_template_data():
+    """Mock template data for testing."""
+    return {
+        'app': {
+            'name': 'Test Template',
+            'description': 'A test template',
+            'mode': 'workflow',
+            'icon_type': 'emoji',
+            'icon': '🧪',
+            'icon_background': '#F0F0F0',
+            'enable_site': True,
+            'enable_api': True
+        },
+        'workflow': {
+            'graph': {
+                'nodes': [
+                    {
+                        'id': 'start',
+                        'type': 'start',
+                        'data': {
+                            'title': 'Start',
+                            'variables': [
+                                {
+                                    'name': 'query',
+                                    'type': 'text-input',
+                                    'label': 'Test Query',
+                                    'required': True
+                                }
+                            ]
+                        },
+                        'position': {'x': 100, 'y': 100}
+                    },
+                    {
+                        'id': 'end',
+                        'type': 'end',
+                        'data': {
+                            'title': 'End',
+                            'outputs': [
+                                {
+                                    'name': 'result',
+                                    'type': 'text',
+                                    'value': '{{#start.query#}}'
+                                }
+                            ]
+                        },
+                        'position': {'x': 300, 'y': 100}
+                    }
+                ],
+                'edges': [
+                    {
+                        'id': 'start-to-end',
+                        'source': 'start',
+                        'target': 'end',
+                        'type': 'custom'
+                    }
+                ],
+                'viewport': {'x': 0, 'y': 0, 'zoom': 1}
+            },
+            'features': {
+                'opening_statement': 'Welcome to the test template!',
+                'suggested_questions': ['What is this?', 'How does it work?'],
+                'speech_to_text': {'enabled': False},
+                'text_to_speech': {'enabled': False},
+                'citation': {'enabled': False},
+                'moderation': {'enabled': False}
+            },
+            'environment_variables': [],
+            'conversation_variables': []
+        }
+    }
+
 
 # ============================================================================
 # Mock Services

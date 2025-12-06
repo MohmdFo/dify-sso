@@ -13,10 +13,11 @@ Environment variables are used to configure credentials, database, and Redis con
 """
 
 import datetime
+import json
 import logging
 import os
 import secrets
-import time
+import sys
 import urllib.parse
 
 import jwt
@@ -33,8 +34,10 @@ from sqlalchemy import create_engine
 logger = logging.getLogger(__name__)
 from sqlalchemy.ext.automap import automap_base
 from sqlalchemy.orm import sessionmaker
+from apps.auth.template_manager import create_default_template_for_user, _get_template_for_existing_users_enabled
 
 load_dotenv()
+
 
 # Casdoor credentials and certificate
 # Load the certificate from a file path defined in the environment
@@ -527,6 +530,10 @@ def ensure_tenant(account, session, Base):
                 logging.info(f"current_tenant_id column does not exist in accounts table")
         except Exception as e:
             logging.warning(f"Could not set current_tenant_id: {e}")
+            
+        # Template creation moved to after token generation
+        # Marking this as a new user for template creation later
+        setattr(tenant, '_is_new_user', True)
     else:
         # Ensure existing users have their current_tenant_id set (only if column exists)
         try:
@@ -540,6 +547,12 @@ def ensure_tenant(account, session, Base):
                 logging.info(f"current_tenant_id column does not exist in accounts table")
         except Exception as e:
             logging.warning(f"Could not update current_tenant_id: {e}")
+            
+        # Mark as existing user for template creation later
+        setattr(tenant, '_is_new_user', False)
+        
+        # Template creation for existing users moved to after token generation
+        # This will be handled after tokens are stored in Redis
     
     return tenant
 
@@ -567,6 +580,10 @@ def process_dify_login(user_info: dict, redirect_uri: str) -> RedirectResponse:
     :return: A FastAPI RedirectResponse that redirects the user to the application with tokens.
     :raises HTTPException: If required user information is missing or database tables are not found.
     """
+    print("\n\n" + "="*80, flush=True)
+    print("🚀 PROCESS_DIFY_LOGIN CALLED!", flush=True)
+    print("="*80 + "\n", flush=True)
+    
     # Log the full user_info for debugging
     logging.info(f"Processing user_info: {user_info}")
     logging.info(f"Available fields in user_info: {list(user_info.keys())}")
@@ -778,7 +795,9 @@ def process_dify_login(user_info: dict, redirect_uri: str) -> RedirectResponse:
             "process_dify_login_account_integrates_table_check"
         )
 
-    ensure_tenant(account, session, Base)
+    # Ensure tenant exists and mark if it's a new user
+    # Template creation happens after tokens are stored in Redis
+    tenant = ensure_tenant(account, session, Base)
 
     console_token = generate_dify_access_token(
         account_id, expire_minutes=60, edition="dify"
@@ -809,6 +828,50 @@ def process_dify_login(user_info: dict, redirect_uri: str) -> RedirectResponse:
     except Exception as e:
         logging.error(f"❌ Failed to store console_token in Redis: {e}")
         logging.warning("⚠️  Console token not stored in Redis - webhook logout may not work")
+
+    # Create template immediately on login
+    try:
+        is_new_user = getattr(tenant, '_is_new_user', False)
+        
+        logging.info(f"🔍 TEMPLATE DEBUG: is_new_user={is_new_user}, tenant_id={tenant.id}, account_id={account.id}")
+        logging.info(f"🔍 TEMPLATE DEBUG: template_enabled={os.getenv('DEFAULT_TEMPLATE_ENABLED', 'false')}")
+        
+        if is_new_user:
+            logging.info(f"🆕 New user {account.id} - creating template immediately")
+            app_id = create_default_template_for_user(
+                account_id=str(account.id),
+                tenant_id=str(tenant.id),
+                session=session,
+                Base=Base,
+                console_token=console_token,
+                refresh_token=refresh_token,
+                force_for_existing=True
+            )
+            if app_id:
+                logging.info(f"✅ Created template app {app_id} for new user {account.id}")
+            else:
+                logging.warning(f"⚠️ Template creation returned None for new user {account.id}")
+        elif _get_template_for_existing_users_enabled():
+            logging.info(f"👤 Existing user {account.id} - checking for template")
+            app_id = create_default_template_for_user(
+                account_id=str(account.id),
+                tenant_id=str(tenant.id),
+                session=session,
+                Base=Base,
+                console_token=console_token,
+                refresh_token=refresh_token,
+                force_for_existing=False
+            )
+            if app_id:
+                logging.info(f"✅ Created template app {app_id} for existing user {account.id}")
+            else:
+                logging.info(f"ℹ️ No template created for existing user {account.id}")
+        else:
+            logging.info(f"ℹ️ User {account.id} - template creation disabled for existing users")
+    except Exception as e:
+        logging.error(f"❌ Error creating template: {e}")
+        logging.exception(e)
+        # Don't fail login if template creation fails
 
     redirect_url = (
         f"{redirect_uri}?access_token={console_token}&refresh_token={refresh_token}"
