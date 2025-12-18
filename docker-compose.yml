@@ -1,5 +1,3 @@
-version: "3.8"
-
 services:
   web:
     build:
@@ -9,15 +7,30 @@ services:
     # load your local .env (make sure it defines CASDOOR_* etc.)
     env_file:
       - .env
-    # map port 8000 on your host to 8000 in the container
+    environment:
+      # Storage path for encryption keys (inside container)
+      - STORAGE_PATH=/app/storage
+    # map port 8001 on your host to 8001 in the container
     ports:
       - "8001:8001"
     # for development, mount your code and enable --reload
     volumes:
       - .:/app:cached
+      # Mount the same storage directory as Dify API
+      # This allows SSO Gateway to write encryption keys that Dify can read
+      - ${DIFY_STORAGE_PATH}:/app/storage
     command: >
       uvicorn apps.main:app
       --host 0.0.0.0
       --port 8001
       --reload
     restart: unless-stopped
+    networks:
+      - default
+      # If Dify uses a custom network, add it here
+      # - dify_default
+
+# If you want to use Dify's network, uncomment this:
+# networks:
+#   dify_default:
+#     external: true

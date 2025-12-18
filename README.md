@@ -2,6 +2,8 @@
 
 Dify SSO Gateway is a FastAPI-based Single Sign-On (SSO) service that integrates with [Casdoor](https://casdoor.org/) to provide OAuth-based authentication and token management in a Dify-like format. The gateway handles user login, signup, and callback flows while dynamically constructing callback URLs and generating both access and refresh tokens. It also includes health-check endpoints, API versioning, and logging to ensure a scalable and maintainable authentication solution.
 
+**🚀 NEW in v0.1.0: Automatic Tenant Encryption Key Generation** - The gateway now automatically generates RSA encryption keys for tenants, fixing the critical issue where users couldn't add model provider credentials. See [TENANT_ENCRYPTION_KEY_GENERATION.md](TENANT_ENCRYPTION_KEY_GENERATION.md) for details.
+
 **🚀 NEW in v0.0.0-rc.30: Complete Session Invalidation System** - Users are now properly logged out from Dify when logging out from Casdoor, with comprehensive token blacklisting and middleware protection.
 
 ---

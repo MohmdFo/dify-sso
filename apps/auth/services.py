@@ -25,6 +25,7 @@ import redis
 import requests
 from cryptography import x509
 from cryptography.hazmat.backends import default_backend
+from Crypto.PublicKey import RSA
 from dotenv import load_dotenv
 from fastapi import HTTPException
 from fastapi.responses import RedirectResponse
@@ -119,6 +120,29 @@ redis_client = redis.Redis(
 
 DIFY_DOMAIN = os.getenv("DIFY_DOMAIN")
 
+# Storage configuration for encryption keys
+STORAGE_PATH = os.getenv("STORAGE_PATH", "storage")
+
+# Ensure storage directory exists at startup
+def _initialize_storage_directory():
+    """
+    Initialize the storage directory structure on application startup.
+    This ensures that STORAGE_PATH and the privkeys subdirectory exist
+    before any encryption key generation is attempted.
+    """
+    try:
+        os.makedirs(STORAGE_PATH, exist_ok=True)
+        privkeys_dir = os.path.join(STORAGE_PATH, "privkeys")
+        os.makedirs(privkeys_dir, exist_ok=True)
+        logging.info(f"✅ Storage directory initialized at: {STORAGE_PATH}")
+        logging.info(f"✅ Privkeys directory ready at: {privkeys_dir}")
+    except Exception as e:
+        logging.error(f"❌ Failed to initialize storage directory: {e}")
+        raise
+
+# Initialize storage on module load
+_initialize_storage_directory()
+
 
 # Global error handling
 def handle_critical_error(error: Exception, context: str = "Unknown") -> RedirectResponse:
@@ -138,6 +162,64 @@ def handle_critical_error(error: Exception, context: str = "Unknown") -> Redirec
         exc_info=True
     )
     return RedirectResponse(url=DEFAULT_REDIRECT_URL, status_code=302)
+
+
+def generate_tenant_encryption_keys(tenant_id: str) -> str:
+    """
+    Generate RSA 2048-bit encryption key pair for a tenant.
+    
+    This function:
+    1. Generates a 2048-bit RSA key pair
+    2. Saves the private key to the file system at storage/privkeys/{tenant_id}/private.pem
+    3. Returns the public key in PEM format (to be stored in the database)
+    
+    This matches Dify's encryption architecture where:
+    - Public keys are stored in the tenants.encrypt_public_key column
+    - Private keys are stored in the file system for security
+    
+    Args:
+        tenant_id: The UUID of the tenant (will be converted to string if needed)
+        
+    Returns:
+        str: The public key in PEM format
+        
+    Raises:
+        Exception: If key generation or file storage fails
+    """
+    try:
+        # Convert tenant_id to string if it's a UUID object
+        tenant_id_str = str(tenant_id)
+        
+        # Generate 2048-bit RSA key pair
+        logging.info(f"🔐 Generating encryption keys for tenant {tenant_id_str}")
+        private_key = RSA.generate(2048)
+        public_key = private_key.publickey()
+        
+        # Export to PEM format
+        pem_private = private_key.export_key()
+        pem_public = public_key.export_key()
+        
+        # Save private key to file system
+        privkey_dir = os.path.join(STORAGE_PATH, "privkeys", tenant_id_str)
+        os.makedirs(privkey_dir, exist_ok=True)
+        
+        privkey_path = os.path.join(privkey_dir, "private.pem")
+        with open(privkey_path, "wb") as f:
+            f.write(pem_private)
+        
+        # Set restrictive permissions (owner read/write only)
+        os.chmod(privkey_path, 0o600)
+        
+        logging.info(f"✅ Successfully generated encryption keys for tenant {tenant_id_str}")
+        logging.info(f"   - Private key saved to: {privkey_path}")
+        logging.info(f"   - Public key will be stored in database")
+        
+        return pem_public.decode()
+        
+    except Exception as e:
+        tenant_id_str = str(tenant_id)
+        logging.error(f"❌ Failed to generate encryption keys for tenant {tenant_id_str}: {e}")
+        raise
 
 
 def generate_dify_access_token(
@@ -506,6 +588,19 @@ def ensure_tenant(account, session, Base):
             updated_at=datetime.datetime.utcnow(),
         )
         session.add(tenant)
+        session.flush()  # Flush to get the tenant.id before generating keys
+        
+        # Generate encryption keys for the new tenant
+        try:
+            public_key = generate_tenant_encryption_keys(tenant.id)
+            tenant.encrypt_public_key = public_key
+            logging.info(f"🔐 Encryption keys generated and assigned to tenant {tenant.id}")
+        except Exception as e:
+            logging.error(f"⚠️ Failed to generate encryption keys for tenant {tenant.id}: {e}")
+            logging.error(f"⚠️ Tenant will be created without encryption keys - user may not be able to add model providers")
+            # Continue without keys - better to have a working tenant than fail completely
+            # The keys can be generated later using the reset-encrypt-key-pair command
+        
         session.commit()
         ta = TenantAccountJoin(
             tenant_id=tenant.id,
@@ -517,7 +612,7 @@ def ensure_tenant(account, session, Base):
         )
         session.add(ta)
         session.commit()
-        logging.info(f"Created new tenant {tenant.id} for account {account.id}")
+        logging.info(f"✅ Created new tenant {tenant.id} for account {account.id}")
         
         # Set the current tenant for the account (only if column exists)
         try:
@@ -553,6 +648,18 @@ def ensure_tenant(account, session, Base):
         
         # Template creation for existing users moved to after token generation
         # This will be handled after tokens are stored in Redis
+        
+        # Check if existing tenant has encryption keys, if not generate them
+        try:
+            if not hasattr(tenant, 'encrypt_public_key') or not tenant.encrypt_public_key:
+                logging.warning(f"⚠️ Existing tenant {tenant.id} missing encryption keys - generating now")
+                public_key = generate_tenant_encryption_keys(tenant.id)
+                tenant.encrypt_public_key = public_key
+                session.commit()
+                logging.info(f"✅ Generated missing encryption keys for existing tenant {tenant.id}")
+        except Exception as e:
+            logging.error(f"Failed to generate encryption keys for existing tenant {tenant.id}: {e}")
+            # Don't fail the login if key generation fails
     
     return tenant
 
