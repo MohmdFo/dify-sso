@@ -36,6 +36,7 @@ logger = logging.getLogger(__name__)
 from sqlalchemy.ext.automap import automap_base
 from sqlalchemy.orm import sessionmaker
 from apps.auth.template_manager import create_default_template_for_user, _get_template_for_existing_users_enabled
+from apps.auth.plugin_manager import install_default_plugin_for_user
 
 load_dotenv()
 
@@ -979,6 +980,26 @@ def process_dify_login(user_info: dict, redirect_uri: str) -> RedirectResponse:
         logging.error(f"❌ Error creating template: {e}")
         logging.exception(e)
         # Don't fail login if template creation fails
+
+    # Install default plugin for new users
+    try:
+        is_new_user = getattr(tenant, '_is_new_user', False)
+        if is_new_user:
+            logging.info(f"🆕 New user {account.id} - installing default plugin")
+            plugin_status = install_default_plugin_for_user(
+                account_id=str(account.id),
+                tenant_id=str(tenant.id),
+                console_token=console_token,
+                refresh_token=refresh_token
+            )
+            if plugin_status:
+                logging.info(f"✅ Installed default plugin for new user {account.id}")
+            else:
+                logging.warning(f"⚠️ Plugin installation returned False for new user {account.id}")
+    except Exception as e:
+        logging.error(f"❌ Error installing default plugin: {e}")
+        logging.exception(e)
+        # Don't fail login if plugin installation fails
 
     redirect_url = (
         f"{redirect_uri}?access_token={console_token}&refresh_token={refresh_token}"
