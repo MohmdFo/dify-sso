@@ -119,7 +119,8 @@ def _get_user_tokens_from_redis(account_id: str) -> Optional[Dict[str, str]]:
 
 
 def _has_plugin_installed(tenant_id: str, plugin_unique_identifier: str, 
-                          console_token: Optional[str] = None) -> bool:
+                          console_token: Optional[str] = None,
+                          account_id: Optional[str] = None) -> bool:
     """
     Check if plugin is already installed for the tenant.
     
@@ -127,6 +128,7 @@ def _has_plugin_installed(tenant_id: str, plugin_unique_identifier: str,
         tenant_id: The tenant ID
         plugin_unique_identifier: The plugin unique identifier to check
         console_token: Console token for API authentication
+        account_id: The account ID for CSRF token generation
         
     Returns:
         True if plugin is installed, False otherwise
@@ -140,11 +142,12 @@ def _has_plugin_installed(tenant_id: str, plugin_unique_identifier: str,
             logging.warning("⚠️ No console_token provided, cannot check installed plugins")
             return False
         
-        # Generate CSRF token
+        # Generate CSRF token - use account_id if available, otherwise tenant_id
         secret_key = os.getenv("SECRET_KEY", "your-secret-key")
+        csrf_sub = account_id if account_id else tenant_id
         csrf_payload = {
             "exp": datetime.utcnow() + timedelta(hours=24),
-            "sub": tenant_id
+            "sub": csrf_sub
         }
         csrf_token = jwt.encode(csrf_payload, secret_key, algorithm="HS256")
         
@@ -193,13 +196,14 @@ def _has_plugin_installed(tenant_id: str, plugin_unique_identifier: str,
         return False
 
 
-def _upload_plugin_package(plugin_content: bytes, console_token: str) -> Optional[str]:
+def _upload_plugin_package(plugin_content: bytes, console_token: str, account_id: str) -> Optional[str]:
     """
     Upload plugin package file to Dify and get unique identifier.
     
     Args:
         plugin_content: Plugin file content as bytes
         console_token: Console token for API authentication
+        account_id: The account ID for CSRF token generation
         
     Returns:
         Plugin unique identifier or None if upload failed
@@ -208,11 +212,11 @@ def _upload_plugin_package(plugin_content: bytes, console_token: str) -> Optiona
         dify_domain = _get_dify_domain()
         api_url = f"{dify_domain}/console/api/workspaces/current/plugin/upload/pkg"
         
-        # Generate CSRF token
+        # Generate CSRF token - must use account_id
         secret_key = os.getenv("SECRET_KEY", "your-secret-key")
         csrf_payload = {
             "exp": datetime.utcnow() + timedelta(hours=24),
-            "sub": "plugin_upload"
+            "sub": account_id
         }
         csrf_token = jwt.encode(csrf_payload, secret_key, algorithm="HS256")
         
@@ -267,13 +271,14 @@ def _upload_plugin_package(plugin_content: bytes, console_token: str) -> Optiona
         return None
 
 
-def _install_plugin_via_api(plugin_unique_identifier: str, console_token: str) -> bool:
+def _install_plugin_via_api(plugin_unique_identifier: str, console_token: str, account_id: str) -> bool:
     """
     Install plugin using the unique identifier.
     
     Args:
         plugin_unique_identifier: The plugin unique identifier from upload
         console_token: Console token for API authentication
+        account_id: The account ID for CSRF token generation
         
     Returns:
         True if installation was successful, False otherwise
@@ -282,11 +287,11 @@ def _install_plugin_via_api(plugin_unique_identifier: str, console_token: str) -
         dify_domain = _get_dify_domain()
         api_url = f"{dify_domain}/console/api/workspaces/current/plugin/install/pkg"
         
-        # Generate CSRF token
+        # Generate CSRF token - must use account_id
         secret_key = os.getenv("SECRET_KEY", "your-secret-key")
         csrf_payload = {
             "exp": datetime.utcnow() + timedelta(hours=24),
-            "sub": "plugin_install"
+            "sub": account_id
         }
         csrf_token = jwt.encode(csrf_payload, secret_key, algorithm="HS256")
         
@@ -405,20 +410,20 @@ def install_default_plugin_for_user(account_id: str, tenant_id: str,
         
         # Step 2: Upload plugin package
         logging.info("📤 Uploading plugin package to Dify...")
-        plugin_unique_identifier = _upload_plugin_package(plugin_content, console_token)
+        plugin_unique_identifier = _upload_plugin_package(plugin_content, console_token, account_id)
         if not plugin_unique_identifier:
             logging.error("❌ Failed to upload plugin package")
             return False
         
         # Step 3: Check if plugin is already installed
         logging.info(f"🔍 Checking if plugin {plugin_unique_identifier} is already installed...")
-        if _has_plugin_installed(tenant_id, plugin_unique_identifier, console_token):
+        if _has_plugin_installed(tenant_id, plugin_unique_identifier, console_token, account_id):
             logging.info(f"✅ Plugin {plugin_unique_identifier} is already installed, skipping installation")
             return True
         
         # Step 4: Install plugin
         logging.info(f"🔧 Installing plugin {plugin_unique_identifier}...")
-        install_success = _install_plugin_via_api(plugin_unique_identifier, console_token)
+        install_success = _install_plugin_via_api(plugin_unique_identifier, console_token, account_id)
         
         if install_success:
             logging.info(f"✅ Successfully installed default plugin for user {account_id}")
